@@ -1,0 +1,11 @@
+[version]
+0.1
+
+[default.deploy.parameters]
+stack_name = "blanket-run-winterhacks"
+resolve_s3 = true
+s3_prefix = "blanket-run-winterhacks"
+region = "ap-south-1"
+confirm_changeset = true
+capabilities = "CAPABILITY_IAM"
+parameter_overrides = "StageName=\"prod\""

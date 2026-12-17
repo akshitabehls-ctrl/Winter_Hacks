@@ -1,0 +1,109 @@
+"""API Gateway HTTP API Lambda handler for Blanket Run."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from core.models import ConflictError, NotFoundError, ValidationError
+from core.service import BlanketRunService
+from core.store import DynamoStore
+from handlers.ws import broadcast_ws
+
+_SERVICE: BlanketRunService | None = None
+
+
+def _get_service() -> BlanketRunService:
+    global _SERVICE
+    if _SERVICE is None:
+        _SERVICE = BlanketRunService(DynamoStore(), broadcaster=broadcast_ws)
+    return _SERVICE
+
+
+def _resp(status: int, body: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "statusCode": status,
+        "headers": {
+            "Content-Type": "application/json",
+            "Access-Control-Allow-Origin": "*",
+        },
+        "body": json.dumps(body, default=str),
+    }
+
+
+def _parse_body(event: dict[str, Any]) -> dict[str, Any]:
+    raw = event.get("body") or "{}"
+    return json.loads(raw)
+
+
+def lambda_handler(event: dict[str, Any], _context: Any, service: BlanketRunService | None = None) -> dict[str, Any]:
+    svc = service or _get_service()
+    http = event.get("requestContext", {}).get("http", {})
+    method = (http.get("method") or event.get("httpMethod") or "GET").upper()
+    path = http.get("path") or event.get("rawPath") or event.get("path") or "/"
+    params = event.get("pathParameters") or {}
+
+    try:
+        if method == "GET" and path.endswith("/state"):
+            return _resp(200, svc.get_state())
+
+        body = _parse_body(event)
+
+        if method == "POST" and path.endswith("/bundles/intake"):
+            created = svc.create_bundle_from_pile(
+                point_id=body["pointId"],
+                raw_notes=body["rawNotes"],
+                label=body.get("label"),
+            )
+            return _resp(201, {"bundle": created, "state": svc.get_state()})
+
+        if method == "POST" and "/bundles/" in path and path.endswith("/claim"):
+            bundle_id = params.get("bundleId") or path.split("/")[-2]
+            claim = svc.claim_bundle(
+                bundle_id=bundle_id,
+                volunteer_id=body["volunteerId"],
+                shelter_id=body["shelterId"],
+                expected_version=body.get("expectedVersion"),
+            )
+            return _resp(200, {"claim": claim, "state": svc.get_state()})
+
+        if method == "POST" and "/claims/" in path and path.endswith("/pickup"):
+            claim_id = params.get("claimId") or path.split("/")[-2]
+            claim = svc.pickup_claim(claim_id, body["volunteerId"])
+            return _resp(200, {"claim": claim, "state": svc.get_state()})
+
+        if method == "POST" and "/claims/" in path and path.endswith("/deliver"):
+            claim_id = params.get("claimId") or path.split("/")[-2]
+            claim = svc.deliver_claim(claim_id, body["volunteerId"])
+            return _resp(200, {"claim": claim, "state": svc.get_state()})
+
+        if method == "POST" and "/claims/" in path and path.endswith("/reroute"):
+            claim_id = params.get("claimId") or path.split("/")[-2]
+            claim = svc.reroute_claim(claim_id, body["newShelterId"], body["volunteerId"])
+            return _resp(200, {"claim": claim, "state": svc.get_state()})
+
+        if method == "POST" and "/claims/" in path and path.endswith("/return"):
+            claim_id = params.get("claimId") or path.split("/")[-2]
+            claim = svc.return_claim(claim_id, body["volunteerId"])
+            return _resp(200, {"claim": claim, "state": svc.get_state()})
+
+        if method == "PATCH" and "/shelters/" in path and path.endswith("/needs"):
+            shelter_id = params.get("shelterId") or path.split("/")[-2]
+            res = svc.update_shelter_need(
+                shelter_id=shelter_id,
+                blankets_needed=int(body["blanketsNeeded"]),
+                jackets_needed=int(body["jacketsNeeded"]),
+                urgency=body["urgency"],
+            )
+            return _resp(200, {**res, "state": svc.get_state()})
+
+        if method == "POST" and path.endswith("/demo/reset"):
+            return _resp(200, {"state": svc.reset_demo()})
+
+        return _resp(404, {"error": f"Route not found: {method} {path}"})
+    except ConflictError as exc:
+        return _resp(409, {"error": exc.message, "alternatives": exc.alternatives, "state": svc.get_state()})
+    except NotFoundError as exc:
+        return _resp(404, {"error": str(exc)})
+    except (ValidationError, KeyError, ValueError) as exc:
+        return _resp(400, {"error": str(exc)})

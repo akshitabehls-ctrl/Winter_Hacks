@@ -103,3 +103,49 @@ Judges (engineers, founders, and developer advocates from Amazon, Netflix, Adobe
 * **0:55–1:40 — Proof #1 (Simultaneous Claim Race):** Two side-by-side volunteer sessions claim Bundle `#B-04` at the same time — Volunteer A locks it (`200 OK`), Volunteer B gets an instant `409 Conflict` + nearby alternative suggestion, and stock remains exact.
 * **1:40–2:25 — Proof #2 (Mid-Route Shelter Change):** While Volunteer A is `In-Transit`, Shelter 1 drops its blanket need to `0` (while Shelter 2 marks blankets `Urgent`). Volunteer A receives an instant WebSocket reroute prompt, taps **Accept Reroute**, and the `StockLedger` + fulfillment counters reconcile cleanly.
 * **2:25–2:50 — AWS Architecture Recap:** Amplify, API Gateway (REST + WebSockets), Lambda, and DynamoDB `TransactWriteItems` + Streams.
+
+---
+
+## 5. Repository Structure & Running Locally / Deploying with AWS SAM
+
+```text
+├── template.yaml          # AWS SAM template (DynamoDB + Streams + TTL, HTTP + WebSocket APIs, Lambdas)
+├── samconfig.toml         # SAM deploy configuration
+├── backend/
+│   ├── core/              # Shared domain models, DynamoStore (TransactWriteItems) & MemoryStore, BlanketRunService
+│   ├── handlers/          # AWS Lambda handlers (api.py, streams.py, ws.py)
+│   ├── local_server.py    # FastAPI + WebSocket local dev server running the exact same service
+│   └── tests/             # Concurrency race, mid-route reroute, TTL expiry & Lambda handler tests
+└── frontend/              # React + Vite + TypeScript operational dashboard & race simulator
+```
+
+### Run Locally (Instant Dev Mode)
+1. **Start the local API + WebSocket server** (using `ml_env` or any Python env with `fastapi`, `uvicorn`, `pydantic`):
+   ```bash
+   uvicorn backend.local_server:app --reload --port 8000
+   ```
+   *(If running from repo root on WSL: `PYTHONPATH=backend /home/mriga/miniconda3/envs/ml_env/bin/uvicorn backend.local_server:app --reload --port 8000`)*
+2. **Start the frontend:**
+   ```bash
+   cd frontend
+   npm install
+   npm run dev
+   ```
+3. **Run concurrency & reconciliation tests:**
+   ```bash
+   /home/mriga/miniconda3/envs/ml_env/bin/pytest -v backend/tests
+   ```
+
+### Deploy Live to AWS (Ship It)
+1. Build and deploy the backend with **AWS SAM CLI**:
+   ```bash
+   sam build
+   sam deploy --guided
+   ```
+2. Copy the `HttpApiUrl` and `WebSocketUrl` outputs into `frontend/.env.production`:
+   ```env
+   VITE_API_URL=https://<your-http-api-id>.execute-api.<region>.amazonaws.com/prod
+   VITE_WS_URL=wss://<your-ws-api-id>.execute-api.<region>.amazonaws.com/prod
+   ```
+3. Build `frontend/` (`npm run build`) and deploy `frontend/dist` to **AWS Amplify Hosting** (or S3 + CloudFront).
+

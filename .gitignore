@@ -1,0 +1,23 @@
+# Node / Frontend
+node_modules/
+frontend/dist/
+npm-debug.log*
+*.log
+
+# Python / Backend
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# AWS SAM / Environment
+.aws-sam/
+.env
+.env.local
+.env.production
+
+# OS
+.DS_Store
+Thumbs.db
