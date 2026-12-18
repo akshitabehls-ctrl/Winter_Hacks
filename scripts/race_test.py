@@ -3,8 +3,13 @@
 
 Usage:
     python scripts/race_test.py https://<api-id>.execute-api.<region>.amazonaws.com/prod
-    python scripts/race_test.py --url http://127.0.0.1:8000 --concurrency 15
+    python scripts/race_test.py https://<api-id>.execute-api.<region>.amazonaws.com/prod -n 15 --reset --admin-key "$ADMIN_KEY"
     BLANKET_RUN_API_URL=https://... python scripts/race_test.py
+
+Losing request classification:
+    - HTTP 409 Conflict -> expected loser
+    - Anything else (5xx, timeouts, network errors, non-409 4xx) -> unexpected failure
+      reported with full response body/error; script exits non-zero.
 
 Uses only the Python standard library (no external dependencies required).
 """
@@ -14,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import socket
 import sys
 import threading
 import time
@@ -28,22 +34,54 @@ def _http_json(
     method: str,
     url: str,
     payload: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
     timeout: float = 15.0,
-) -> tuple[int, dict[str, Any]]:
+) -> tuple[int, dict[str, Any], str | None]:
+    """Perform an HTTP JSON request, returning (status_code, body_dict, transport_error_kind).
+
+    status_code == 0 indicates a client/transport failure (TIMEOUT, NETWORK_ERROR, CLIENT_ERROR).
+    """
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    headers = {"Content-Type": "application/json"} if data is not None else {}
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    req_headers: dict[str, str] = {}
+    if data is not None:
+        req_headers["Content-Type"] = "application/json"
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8")
-            return resp.status, json.loads(raw) if raw else {}
+            return resp.status, (json.loads(raw) if raw else {}), None
     except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8")
+        raw = exc.read().decode("utf-8", errors="replace")
         try:
             parsed = json.loads(raw) if raw else {}
         except json.JSONDecodeError:
             parsed = {"raw": raw}
-        return exc.code, parsed
+        return exc.code, parsed, None
+    except (TimeoutError, socket.timeout) as exc:
+        return 0, {"error": f"Request timed out after {timeout}s ({exc})"}, "TIMEOUT"
+    except urllib.error.URLError as exc:
+        reason = exc.reason
+        if isinstance(reason, (TimeoutError, socket.timeout)) or "timed out" in str(reason).lower():
+            return 0, {"error": f"Request timed out: {reason}"}, "TIMEOUT"
+        return 0, {"error": f"Network error: {reason}"}, "NETWORK_ERROR"
+    except Exception as exc:  # pragma: no cover - safety net
+        return 0, {"error": f"Client error: {exc}"}, "CLIENT_ERROR"
+
+
+def _classify_result(status: int, transport_error: str | None) -> str:
+    if status == 200:
+        return "WINNER"
+    if status == 409:
+        return "EXPECTED_LOSER_409"
+    if transport_error == "TIMEOUT":
+        return "TIMEOUT"
+    if transport_error is not None:
+        return transport_error
+    if 500 <= status <= 599:
+        return "SERVER_5XX"
+    return f"UNEXPECTED_HTTP_{status}"
 
 
 def _point_totals(state: dict[str, Any]) -> dict[str, tuple[int, int]]:
@@ -71,19 +109,45 @@ def run_race(
     bundle_id: str | None = None,
     shelter_id: str | None = None,
     timeout: float = 15.0,
+    reset: bool = False,
+    admin_key: str | None = None,
 ) -> int:
     base = base_url.rstrip("/")
     print(f"[race_test] Target API: {base}")
 
-    status, before_state = _http_json("GET", f"{base}/state", timeout=timeout)
+    if reset:
+        if not admin_key:
+            print(
+                "ERROR: --reset requires --admin-key (or BLANKET_RUN_ADMIN_KEY env var) for X-Admin-Key.",
+                file=sys.stderr,
+            )
+            return 1
+        reset_status, reset_body, reset_err = _http_json(
+            "POST",
+            f"{base}/demo/reset",
+            headers={"X-Admin-Key": admin_key},
+            timeout=timeout,
+        )
+        if reset_status != 200:
+            print(
+                f"ERROR: POST /demo/reset failed (status={reset_status}, err={reset_err}): {reset_body}",
+                file=sys.stderr,
+            )
+            return 1
+        print("[race_test] Demo state reset via POST /demo/reset (200 OK).")
+
+    status, before_state, err = _http_json("GET", f"{base}/state", timeout=timeout)
     if status != 200:
-        print(f"ERROR: GET /state returned HTTP {status}: {before_state}", file=sys.stderr)
+        print(f"ERROR: GET /state returned status={status} (err={err}): {before_state}", file=sys.stderr)
         return 1
 
     bundles = before_state.get("bundles", [])
     shelters = before_state.get("shelters", [])
     if not shelters:
-        print("ERROR: No shelters found in /state. Try POST /demo/reset first.", file=sys.stderr)
+        print(
+            "ERROR: No shelters found in /state. Run POST /demo/reset with X-Admin-Key (or pass --reset --admin-key).",
+            file=sys.stderr,
+        )
         return 1
 
     if bundle_id:
@@ -101,7 +165,10 @@ def run_race(
     else:
         avail = [b for b in bundles if b["status"] == "AVAILABLE"]
         if not avail:
-            print("ERROR: No AVAILABLE bundles found. Run POST /demo/reset or sort a new pile.", file=sys.stderr)
+            print(
+                "ERROR: No AVAILABLE bundles found. Run POST /demo/reset with X-Admin-Key (or pass --reset --admin-key).",
+                file=sys.stderr,
+            )
             return 1
         target_bundle = avail[0]
 
@@ -128,7 +195,7 @@ def run_race(
         req_id = f"race-{run_tag}-{idx + 1:02d}"
         barrier.wait()
         t0 = time.perf_counter()
-        code, body = _http_json(
+        code, body, transport_err = _http_json(
             "POST",
             f"{base}/bundles/{chosen_bundle_id}/claim",
             payload={
@@ -139,31 +206,47 @@ def run_race(
             timeout=timeout,
         )
         elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
-        return {"volunteer": vol, "status": code, "body": body, "elapsedMs": elapsed_ms}
+        classification = _classify_result(code, transport_err)
+        return {
+            "volunteer": vol,
+            "status": code,
+            "classification": classification,
+            "body": body,
+            "elapsedMs": elapsed_ms,
+        }
 
     with ThreadPoolExecutor(max_workers=concurrency) as pool:
         results = list(pool.map(attempt, range(concurrency)))
 
-    winners = [r for r in results if r["status"] == 200]
-    conflicts = [r for r in results if r["status"] == 409]
-    others = [r for r in results if r["status"] not in (200, 409)]
+    winners = [r for r in results if r["classification"] == "WINNER"]
+    expected_losers = [r for r in results if r["classification"] == "EXPECTED_LOSER_409"]
+    unexpected_losers = [
+        r for r in results if r["classification"] not in ("WINNER", "EXPECTED_LOSER_409")
+    ]
 
     print("\n--- Race Results ---")
-    print(f"Total requests : {concurrency}")
-    print(f"200 OK winners : {len(winners)}")
-    print(f"409 Conflicts  : {len(conflicts)}")
-    print(f"Other responses: {len(others)}")
+    print(f"Total requests         : {concurrency}")
+    print(f"200 OK winners         : {len(winners)}")
+    print(f"409 Expected losers    : {len(expected_losers)}")
+    print(f"Non-409 failure losers : {len(unexpected_losers)}")
 
     for w in winners:
         cid = (w["body"].get("claim") or {}).get("claimId", "?")
         print(f"  WINNER -> {w['volunteer']} (claimId={cid}, {w['elapsedMs']}ms)")
-    for o in others:
-        print(f"  UNEXPECTED -> {o['volunteer']}: HTTP {o['status']} {o['body']}")
+    for fail in unexpected_losers:
+        print(
+            f"  FAILURE [{fail['classification']}] -> {fail['volunteer']} "
+            f"(HTTP {fail['status']}, {fail['elapsedMs']}ms): {json.dumps(fail['body'], default=str)}",
+            file=sys.stderr,
+        )
 
     # Fetch post-race state and verify invariants
-    post_status, after_state = _http_json("GET", f"{base}/state", timeout=timeout)
+    post_status, after_state, post_err = _http_json("GET", f"{base}/state", timeout=timeout)
     if post_status != 200:
-        print(f"ERROR: Post-race GET /state failed with HTTP {post_status}", file=sys.stderr)
+        print(
+            f"ERROR: Post-race GET /state failed (status={post_status}, err={post_err}): {after_state}",
+            file=sys.stderr,
+        )
         return 1
 
     after_totals = _point_totals(after_state)
@@ -172,12 +255,15 @@ def run_race(
     after_bundle = next(b for b in after_state["bundles"] if b["bundleId"] == chosen_bundle_id)
 
     failures: list[str] = []
+    if unexpected_losers:
+        failures.append(
+            f"{len(unexpected_losers)} non-409 losing request(s) failed "
+            f"({', '.join(sorted({f['classification'] for f in unexpected_losers}))})"
+        )
     if len(winners) != 1:
         failures.append(f"Expected exactly 1 winner (200), got {len(winners)}")
-    if len(conflicts) != concurrency - 1:
-        failures.append(f"Expected {concurrency - 1} conflicts (409), got {len(conflicts)}")
-    if others:
-        failures.append(f"Unexpected non-200/409 responses: {len(others)}")
+    if len(expected_losers) != concurrency - 1:
+        failures.append(f"Expected {concurrency - 1} expected losers (409), got {len(expected_losers)}")
 
     if after_bundle["status"] != "CLAIMED":
         failures.append(f"Expected bundle {chosen_bundle_id} status CLAIMED, got {after_bundle['status']}")
@@ -246,6 +332,16 @@ def main() -> int:
     parser.add_argument("--bundle-id", default=None, help="Specific AVAILABLE bundleId to race on.")
     parser.add_argument("--shelter-id", default=None, help="Target shelterId (defaults to first shelter).")
     parser.add_argument("--timeout", type=float, default=15.0, help="Per-request HTTP timeout in seconds.")
+    parser.add_argument(
+        "--reset",
+        action="store_true",
+        help="Call POST /demo/reset (requires --admin-key or BLANKET_RUN_ADMIN_KEY) before racing.",
+    )
+    parser.add_argument(
+        "--admin-key",
+        default=os.environ.get("BLANKET_RUN_ADMIN_KEY"),
+        help="Admin key sent as X-Admin-Key when --reset is used (or set BLANKET_RUN_ADMIN_KEY).",
+    )
     args = parser.parse_args()
 
     if not args.url:
@@ -259,6 +355,8 @@ def main() -> int:
         bundle_id=args.bundle_id,
         shelter_id=args.shelter_id,
         timeout=args.timeout,
+        reset=args.reset,
+        admin_key=args.admin_key,
     )
 
 

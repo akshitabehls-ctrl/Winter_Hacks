@@ -56,7 +56,8 @@ Claiming a bundle runs a single DynamoDB `TransactWriteItems` transaction across
 
 * Claims do **not** require a client-supplied `expectedVersion`, so a stale browser screen does not cause false conflicts when a bundle is genuinely available.
 * Every write to a `Bundle` or `Claim` increments its monotonic `version`. Delivery (`POST /claims/{id}/deliver`), reroute (`POST /claims/{id}/reroute`), and return-to-hub (`POST /claims/{id}/return`) **require** the current claim `version` in their `ConditionExpression` so a stale screen fails cleanly with `409 Conflict` instead of overwriting a newer route or reroute prompt.
-* When two volunteers race for the same bundle, DynamoDB commits one transaction and cancels the other with `TransactionCanceledException`, which the API translates to `409 Conflict` along with nearby claimable fallback bundles and a `CONFLICT_BLOCKED` ledger entry.
+* When two volunteers race for the same bundle, DynamoDB commits one transaction and cancels the other with `TransactionCanceledException`. `DynamoStore` inspects `CancellationReasons`: `ConditionalCheckFailed` maps directly to `409 Conflict` (with nearby claimable fallback bundles and a `CONFLICT_BLOCKED` ledger entry), while transient `TransactionConflict` cancellations are retried up to 3 times with 10–50 ms jittered backoff before returning `409 Conflict`, preserving idempotent replay results throughout.
+* `DynamoStore.snapshot()` uses `ConsistentRead=True` and follows `LastEvaluatedKey` pagination on every table scan so `GET /state` always returns complete, strongly consistent state.
 
 ### 2. Why Lazy Lease Expiry Instead of DynamoDB TTL
 DynamoDB TTL deletion is asynchronous and can lag minutes to hours, so relying on TTL deletion to unlock abandoned pickups leaves bundles stuck as `CLAIMED` far past their pickup window.
@@ -127,11 +128,13 @@ pip install -r backend/requirements.txt fastapi uvicorn pydantic pytest "moto[dy
 ```
 
 ### 2. Start the local API server
+Set `ADMIN_KEY` if you want to enable admin endpoints (`POST /demo/reset` and `POST /claims/{claimId}/expire`); when unset, those endpoints return `403 Forbidden`:
 ```bash
-PYTHONPATH=backend uvicorn local_server:app --reload --port 8000
+ADMIN_KEY=dev-admin-key PYTHONPATH=backend uvicorn local_server:app --reload --port 8000
 ```
 On Windows PowerShell:
 ```powershell
+$env:ADMIN_KEY="dev-admin-key"
 $env:PYTHONPATH="backend"
 uvicorn local_server:app --reload --port 8000
 ```
@@ -142,7 +145,7 @@ cd frontend
 npm install
 npm run dev
 ```
-Open `http://localhost:5173`. By default the frontend targets `http://127.0.0.1:8000` (override with `VITE_API_URL` in `frontend/.env.local`).
+Open `http://localhost:5173`. By default the frontend targets `http://127.0.0.1:8000` (override with `VITE_API_URL` in `frontend/.env.local`). For admin buttons (**Reset Demo** and **Release Lease**), either set `VITE_ADMIN_KEY` in `frontend/.env.local` or enter the key when prompted in the browser.
 
 ---
 
@@ -167,22 +170,28 @@ Coverage includes:
 ## Deploying to AWS
 
 ### 1. Deploy backend with AWS SAM
+`template.yaml` defines a required `NoEcho` parameter `AdminKey` (with no default committed to the repository) that populates the `ADMIN_KEY` environment variable used to authorize `POST /demo/reset` and `POST /claims/{claimId}/expire` via the `X-Admin-Key` header.
+
 ```bash
 sam validate
 sam build
 sam deploy --guided
 ```
-Record the `HttpApiUrl` output from the CloudFormation stack (for example `https://<api-id>.execute-api.<region>.amazonaws.com/prod`).
+When prompted by `sam deploy --guided`, supply a strong secret for `AdminKey` (do **not** commit it to `samconfig.toml`). Record the `HttpApiUrl` output from the CloudFormation stack (for example `https://<api-id>.execute-api.<region>.amazonaws.com/prod`).
 
-### 2. Seed initial data (optional demo data)
+### 2. Seed initial data (admin-protected)
 ```bash
-curl -X POST "https://<api-id>.execute-api.<region>.amazonaws.com/prod/demo/reset"
+curl -X POST \
+  -H "X-Admin-Key: <your-admin-key>" \
+  "https://<api-id>.execute-api.<region>.amazonaws.com/prod/demo/reset"
 ```
 
 ### 3. Build and deploy frontend (AWS Amplify)
 Create `frontend/.env.production` (ignored by git):
 ```env
 VITE_API_URL=https://<api-id>.execute-api.<region>.amazonaws.com/prod
+# Optional: leave unset to prompt in the browser only when clicking admin actions
+# VITE_ADMIN_KEY=<your-admin-key>
 ```
 Build locally to verify:
 ```bash
@@ -196,22 +205,25 @@ Deploy `frontend/` via **AWS Amplify Hosting** (set `VITE_API_URL` in Amplify En
 
 ## Real-AWS Concurrency Race Proof (`scripts/race_test.py`)
 
-`scripts/race_test.py` uses only the Python standard library. It fetches `/state`, picks an `AVAILABLE` bundle, fires `N` (default `10`) synchronized concurrent claim requests as distinct volunteers with unique `requestId`s, prints the winner and `409` conflict count, and re-fetches `/state` to assert the conservation invariant across every collection point and shelter.
+`scripts/race_test.py` uses only the Python standard library. It fetches `/state`, picks an `AVAILABLE` bundle, fires `N` (default `10`) synchronized concurrent claim requests as distinct volunteers with unique `requestId`s, classifies every losing response (`409` = expected loser; any `5xx`, timeout, network error, or non-`409` status is reported as a failure with its response body and causes a non-zero exit), and re-fetches `/state` to assert the conservation invariant across every collection point and shelter.
 
 ```bash
 python scripts/race_test.py https://<api-id>.execute-api.<region>.amazonaws.com/prod
 ```
-Optional flags:
+Optional flags (including `--reset` with `--admin-key` or `BLANKET_RUN_ADMIN_KEY` to reset demo data first):
 ```bash
 python scripts/race_test.py https://<api-id>.execute-api.<region>.amazonaws.com/prod \
   --concurrency 15 \
   --bundle-id B-101 \
-  --shelter-id SH-HOPE
+  --shelter-id SH-HOPE \
+  --reset \
+  --admin-key "<your-admin-key>"
 ```
-Or pass the endpoint via environment variable:
+Or pass the endpoint and admin key via environment variables:
 ```bash
 export BLANKET_RUN_API_URL=https://<api-id>.execute-api.<region>.amazonaws.com/prod
-python scripts/race_test.py
+export BLANKET_RUN_ADMIN_KEY="<your-admin-key>"
+python scripts/race_test.py --reset
 ```
 
 ---
@@ -219,6 +231,6 @@ python scripts/race_test.py
 ## Known Limits
 
 * **Whole-bundle claiming (no partial splitting):** Volunteers claim an entire sorted bundle as one atomic unit. If a bundle's blanket or jacket count exceeds the target shelter's remaining need, the claim still succeeds, flags `hasSurplus` (`surplusBlankets` / `surplusJackets`) on the claim and UI, and surfaces a reroute or return-to-hub suggestion rather than splitting the physical bundle in the database.
-* **No real authentication or authorization:** Volunteer identity is selected in the UI and sent as a plain `volunteerId` field in request bodies. Production deployment would require real identity verification (e.g., JWT authorizers) and role-based access control between volunteers, shelter admins, and coordinators.
+* **No real volunteer authentication or RBAC:** Admin endpoints (`POST /demo/reset` and `POST /claims/{claimId}/expire`) require the `X-Admin-Key` header matching `ADMIN_KEY`, but volunteer identity on claim/route actions is still client-supplied for hackathon demo ergonomics. Production deployment would require real identity verification (e.g., JWT authorizers) and role-based access control between volunteers, shelter admins, and coordinators.
 * **Single hot inventory counter per collection point:** Every claim, pickup, return, and delivery for a collection point updates the same `CollectionPointsTable` item inside `TransactWriteItems`. Under very high contention at a single hub, DynamoDB transaction conflicts (`TransactionConflict`) could increase; production scale would shard counters or derive hub totals asynchronously from bundle states.
 * **Polling instead of push:** The frontend polls `GET /state` every 3 seconds rather than maintaining persistent WebSocket connections. This keeps the serverless stack simple and reliable at the cost of up to ~3 seconds of update latency and periodic full-table scans on demo-sized datasets (which would need pagination/GSIs at larger scale).

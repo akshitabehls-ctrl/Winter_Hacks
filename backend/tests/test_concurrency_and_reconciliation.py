@@ -1099,5 +1099,69 @@ def test_admin_endpoints_require_matching_admin_key_in_lambda_and_fastapi(
     assert client.post("/demo/reset", headers={"X-Admin-Key": "local-secret"}).status_code == 200
 
 
+# ---------------------------------------------------------------------------
+# 10. scripts/race_test.py loser classification (409 vs 5xx / timeout) & admin reset
+# ---------------------------------------------------------------------------
+def test_race_script_classifies_non_409_losers_as_failures(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import importlib.util
+
+    script_path = Path(__file__).resolve().parents[2] / "scripts" / "race_test.py"
+    spec = importlib.util.spec_from_file_location("race_test_mod", script_path)
+    assert spec is not None and spec.loader is not None
+    race_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(race_mod)
+
+    svc = BlanketRunService(MemoryStore())
+    before_state = svc.get_state()
+    claimed = svc.claim_bundle("B-101", volunteer_id="race-vol-01", shelter_id="SH-HOPE", request_id="r-1")
+    after_state = svc.get_state()
+
+    get_calls = 0
+
+    def fake_http_json(
+        method: str,
+        url: str,
+        payload: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        timeout: float = 15.0,
+    ) -> tuple[int, dict[str, Any], str | None]:
+        nonlocal get_calls
+        if method == "GET" and url.endswith("/state"):
+            get_calls += 1
+            return (200, before_state if get_calls == 1 else after_state, None)
+        if method == "POST" and url.endswith("/demo/reset"):
+            if (headers or {}).get("X-Admin-Key") == "ok-key":
+                return (200, {"state": before_state}, None)
+            return (403, {"error": "Forbidden"}, None)
+        assert payload is not None
+        vol = payload["volunteerId"]
+        if vol == "race-vol-01":
+            return (200, {"claim": claimed}, None)
+        if vol == "race-vol-02":
+            return (502, {"error": "Bad Gateway from API"}, None)
+        if vol == "race-vol-03":
+            return (0, {"error": "Request timed out after 15.0s"}, "TIMEOUT")
+        return (409, {"error": "Already claimed"}, None)
+
+    monkeypatch.setattr(race_mod, "_http_json", fake_http_json)
+
+    # Non-409 losers (502 + TIMEOUT) must cause non-zero exit and report response bodies on stderr
+    rc = race_mod.run_race("https://example.invalid/prod", concurrency=5, reset=True, admin_key="ok-key")
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "SERVER_5XX" in captured.err
+    assert "Bad Gateway from API" in captured.err
+    assert "TIMEOUT" in captured.err
+    assert "Request timed out" in captured.err
+
+    # --reset with wrong key fails cleanly before racing
+    rc_bad_reset = race_mod.run_race("https://example.invalid/prod", concurrency=3, reset=True, admin_key="bad-key")
+    assert rc_bad_reset == 1
+
+
+
 
 
