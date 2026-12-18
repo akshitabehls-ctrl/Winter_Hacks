@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import os
 import threading
 import time
@@ -21,6 +22,7 @@ from .models import (
 from .seed import build_seed_data
 
 CLEANUP_TTL_SECONDS = 7 * 24 * 3600  # 7 days — DynamoDB TTL is cleanup-only, never lease enforcement
+IDEMPOTENCY_TTL_SECONDS = 24 * 3600  # 24 hours retention for client requestId deduplication
 
 
 class Store(Protocol):
@@ -44,6 +46,7 @@ class Store(Protocol):
         lease_expires_at: int,
         cleanup_ttl_epoch: int,
         expired_ledger_factory: Callable[[dict[str, Any]], dict[str, Any]],
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]: ...
     def tx_pickup_claim(
         self,
@@ -52,6 +55,8 @@ class Store(Protocol):
         ledger_entry: dict[str, Any],
         now_epoch: int,
         expected_version: int | None = None,
+        idempotency_key: str | None = None,
+        request_id: str | None = None,
     ) -> dict[str, Any]: ...
     def tx_deliver_claim(
         self,
@@ -61,6 +66,8 @@ class Store(Protocol):
         ledger_entry: dict[str, Any],
         now_epoch: int,
         cleanup_ttl_epoch: int,
+        idempotency_key: str | None = None,
+        request_id: str | None = None,
     ) -> dict[str, Any]: ...
     def tx_reroute_claim(
         self,
@@ -70,6 +77,8 @@ class Store(Protocol):
         expected_version: int,
         ledger_entry: dict[str, Any],
         now_epoch: int,
+        idempotency_key: str | None = None,
+        request_id: str | None = None,
     ) -> dict[str, Any]: ...
     def tx_return_or_expire_claim(
         self,
@@ -79,6 +88,9 @@ class Store(Protocol):
         cleanup_ttl_epoch: int,
         volunteer_id: str | None = None,
         expected_version: int | None = None,
+        now_epoch: int | None = None,
+        idempotency_key: str | None = None,
+        request_id: str | None = None,
     ) -> dict[str, Any]: ...
     def update_shelter_need(
         self,
@@ -100,6 +112,7 @@ class MemoryStore:
         self._lock = threading.RLock()
         self._data: dict[str, dict[str, dict[str, Any]]] = {}
         self._ledger: list[dict[str, Any]] = []
+        self._idempotency: dict[str, dict[str, Any]] = {}
         self.reset_seed()
 
     def reset_seed(self) -> None:
@@ -112,6 +125,24 @@ class MemoryStore:
                 "claims": {c["claimId"]: copy.deepcopy(c) for c in seed["claims"]},
             }
             self._ledger = copy.deepcopy(seed["ledger"])
+            self._idempotency = {}
+
+    def _check_idempotency(self, idempotency_key: str | None, resource_id: str) -> dict[str, Any] | None:
+        if not idempotency_key:
+            return None
+        record = self._idempotency.get(idempotency_key)
+        if not record:
+            return None
+        if record["resourceId"] != resource_id:
+            raise ValidationError(f"requestId was already used for a different resource ({record['resourceId']}).")
+        return copy.deepcopy(record["result"])
+
+    def _record_idempotency(self, idempotency_key: str | None, resource_id: str, result: dict[str, Any]) -> None:
+        if idempotency_key:
+            self._idempotency[idempotency_key] = {
+                "resourceId": resource_id,
+                "result": copy.deepcopy(result),
+            }
 
     def snapshot(self) -> dict[str, list[dict[str, Any]]]:
         with self._lock:
@@ -185,8 +216,13 @@ class MemoryStore:
         lease_expires_at: int,
         cleanup_ttl_epoch: int,
         expired_ledger_factory: Callable[[dict[str, Any]], dict[str, Any]],
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         with self._lock:
+            replay = self._check_idempotency(idempotency_key, bundle_id)
+            if replay is not None:
+                return replay
+
             bundle = self._data["bundles"].get(bundle_id)
             if not bundle:
                 raise NotFoundError(f"Bundle '{bundle_id}' not found")
@@ -260,6 +296,7 @@ class MemoryStore:
 
             self._data["claims"][claim["claimId"]] = copy.deepcopy(claim)
             self._ledger.append(copy.deepcopy(ledger_entry))
+            self._record_idempotency(idempotency_key, bundle_id, claim)
             return copy.deepcopy(claim)
 
     def tx_pickup_claim(
@@ -269,8 +306,14 @@ class MemoryStore:
         ledger_entry: dict[str, Any],
         now_epoch: int,
         expected_version: int | None = None,
+        idempotency_key: str | None = None,
+        request_id: str | None = None,
     ) -> dict[str, Any]:
         with self._lock:
+            replay = self._check_idempotency(idempotency_key, claim_id)
+            if replay is not None:
+                return replay
+
             claim = self._data["claims"].get(claim_id)
             if not claim:
                 raise NotFoundError(f"Claim '{claim_id}' not found")
@@ -297,6 +340,8 @@ class MemoryStore:
             claim["version"] = int(claim.get("version", 1)) + 1
             claim["leaseExpiresAt"] = None
             claim["pickedUpAt"] = utc_now_iso()
+            if request_id is not None:
+                claim["lastRequestId"] = request_id
 
             bundle["status"] = BundleStatus.IN_TRANSIT
             bundle["version"] = int(bundle["version"]) + 1
@@ -308,6 +353,7 @@ class MemoryStore:
             point["inTransitJackets"] += qty_j
 
             self._ledger.append(copy.deepcopy(ledger_entry))
+            self._record_idempotency(idempotency_key, claim_id, claim)
             return copy.deepcopy(claim)
 
     def tx_deliver_claim(
@@ -318,8 +364,14 @@ class MemoryStore:
         ledger_entry: dict[str, Any],
         now_epoch: int,
         cleanup_ttl_epoch: int,
+        idempotency_key: str | None = None,
+        request_id: str | None = None,
     ) -> dict[str, Any]:
         with self._lock:
+            replay = self._check_idempotency(idempotency_key, claim_id)
+            if replay is not None:
+                return replay
+
             claim = self._data["claims"].get(claim_id)
             if not claim:
                 raise NotFoundError(f"Claim '{claim_id}' not found")
@@ -372,12 +424,15 @@ class MemoryStore:
             claim["pendingReroute"] = None
             claim["reroutePrompt"] = None
             claim["ttlEpoch"] = cleanup_ttl_epoch
+            if request_id is not None:
+                claim["lastRequestId"] = request_id
 
             bundle["status"] = BundleStatus.DELIVERED
             bundle["version"] = int(bundle["version"]) + 1
             bundle["leaseExpiresAt"] = None
 
             self._ledger.append(copy.deepcopy(ledger_entry))
+            self._record_idempotency(idempotency_key, claim_id, claim)
             return copy.deepcopy(claim)
 
     def tx_reroute_claim(
@@ -388,8 +443,14 @@ class MemoryStore:
         expected_version: int,
         ledger_entry: dict[str, Any],
         now_epoch: int,
+        idempotency_key: str | None = None,
+        request_id: str | None = None,
     ) -> dict[str, Any]:
         with self._lock:
+            replay = self._check_idempotency(idempotency_key, claim_id)
+            if replay is not None:
+                return replay
+
             claim = self._data["claims"].get(claim_id)
             if not claim:
                 raise NotFoundError(f"Claim '{claim_id}' not found")
@@ -432,7 +493,10 @@ class MemoryStore:
             claim["version"] = current_ver + 1
             claim["pendingReroute"] = None
             claim["reroutePrompt"] = None
+            if request_id is not None:
+                claim["lastRequestId"] = request_id
             self._ledger.append(copy.deepcopy(ledger_entry))
+            self._record_idempotency(idempotency_key, claim_id, claim)
             return copy.deepcopy(claim)
 
     def tx_return_or_expire_claim(
@@ -443,8 +507,15 @@ class MemoryStore:
         cleanup_ttl_epoch: int,
         volunteer_id: str | None = None,
         expected_version: int | None = None,
+        now_epoch: int | None = None,
+        idempotency_key: str | None = None,
+        request_id: str | None = None,
     ) -> dict[str, Any]:
         with self._lock:
+            replay = self._check_idempotency(idempotency_key, claim_id)
+            if replay is not None:
+                return replay
+
             claim = self._data["claims"].get(claim_id)
             if not claim:
                 raise NotFoundError(f"Claim '{claim_id}' not found")
@@ -493,6 +564,8 @@ class MemoryStore:
             claim["pendingReroute"] = None
             claim["reroutePrompt"] = None
             claim["ttlEpoch"] = cleanup_ttl_epoch
+            if request_id is not None:
+                claim["lastRequestId"] = request_id
 
             bundle["status"] = BundleStatus.AVAILABLE
             bundle["version"] = int(bundle["version"]) + 1
@@ -501,6 +574,7 @@ class MemoryStore:
             bundle["leaseExpiresAt"] = None
 
             self._ledger.append(copy.deepcopy(ledger_entry))
+            self._record_idempotency(idempotency_key, claim_id, claim)
             return copy.deepcopy(claim)
 
     def update_shelter_need(
@@ -553,12 +627,52 @@ class DynamoStore:
         self._shelters_name = os.environ["SHELTERS_TABLE"]
         self._claims_name = os.environ["CLAIMS_TABLE"]
         self._ledger_name = os.environ["LEDGER_TABLE"]
+        self._idempotency_name = os.environ.get("IDEMPOTENCY_TABLE")
 
         self._points = self._ddb.Table(self._points_name)
         self._bundles = self._ddb.Table(self._bundles_name)
         self._shelters = self._ddb.Table(self._shelters_name)
         self._claims = self._ddb.Table(self._claims_name)
         self._ledger = self._ddb.Table(self._ledger_name)
+        self._idempotency = self._ddb.Table(self._idempotency_name) if self._idempotency_name else None
+
+    def _get_idempotency(self, idempotency_key: str | None, resource_id: str) -> dict[str, Any] | None:
+        if not idempotency_key or self._idempotency is None:
+            return None
+        item = self._idempotency.get_item(Key={"requestId": idempotency_key}, ConsistentRead=True).get("Item")
+        if not item:
+            return None
+        if item.get("resourceId") != resource_id:
+            raise ValidationError(
+                f"requestId was already used for a different resource ({item.get('resourceId')})."
+            )
+        return json.loads(item["resultJson"])
+
+    def _build_idempotency_put(
+        self,
+        idempotency_key: str,
+        action: str,
+        resource_id: str,
+        result: dict[str, Any],
+        now_epoch: int,
+    ) -> dict[str, Any] | None:
+        if not idempotency_key or not self._idempotency_name:
+            return None
+        return {
+            "Put": {
+                "TableName": self._idempotency_name,
+                "Item": self._serialize_item(
+                    {
+                        "requestId": idempotency_key,
+                        "action": action,
+                        "resourceId": resource_id,
+                        "resultJson": json.dumps(result, default=str),
+                        "ttlEpoch": int(now_epoch) + IDEMPOTENCY_TTL_SECONDS,
+                    }
+                ),
+                "ConditionExpression": "attribute_not_exists(requestId)",
+            }
+        }
 
     @staticmethod
     def _from_ddb(val: Any) -> Any:
@@ -715,7 +829,12 @@ class DynamoStore:
         lease_expires_at: int,
         cleanup_ttl_epoch: int,
         expired_ledger_factory: Callable[[dict[str, Any]], dict[str, Any]],
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
+        replay = self._get_idempotency(idempotency_key, bundle_id)
+        if replay is not None:
+            return replay
+
         # Ensure shelter exists up front so missing shelter returns 404
         self.get_shelter(shelter_id)
 
@@ -938,11 +1057,23 @@ class DynamoStore:
                     },
                 ]
 
+            normalized_claim = self._normalize_claim(copy.deepcopy(claim))
+            idem_put = (
+                self._build_idempotency_put(idempotency_key, "CLAIM", bundle_id, normalized_claim, now_epoch)
+                if idempotency_key
+                else None
+            )
+            if idem_put is not None:
+                tx_items.append(idem_put)
+
             try:
                 self._client.transact_write_items(TransactItems=tx_items)
-                return self._normalize_claim(copy.deepcopy(claim))
+                return normalized_claim
             except self._client_error as exc:
                 if exc.response["Error"]["Code"] == "TransactionCanceledException":
+                    replay = self._get_idempotency(idempotency_key, bundle_id)
+                    if replay is not None:
+                        return replay
                     if attempt == 0:
                         latest = self.get_bundle(bundle_id)
                         latest_exp = latest.get("leaseExpiresAt")
@@ -965,7 +1096,13 @@ class DynamoStore:
         ledger_entry: dict[str, Any],
         now_epoch: int,
         expected_version: int | None = None,
+        idempotency_key: str | None = None,
+        request_id: str | None = None,
     ) -> dict[str, Any]:
+        replay = self._get_idempotency(idempotency_key, claim_id)
+        if replay is not None:
+            return replay
+
         claim = self.get_claim(claim_id)
         if claim["status"] != ClaimStatus.CLAIMED:
             raise ConflictError(f"Claim {claim_id} cannot be picked up from status {claim['status']}.")
@@ -986,6 +1123,7 @@ class DynamoStore:
         now_iso = utc_now_iso()
 
         cond = "#s = :claimed AND volunteerId = :vol AND #v = :ver"
+        upd_set = "#s = :transit, pickedUpAt = :nowIso"
         vals: dict[str, Any] = {
             ":claimed": {"S": ClaimStatus.CLAIMED},
             ":vol": {"S": volunteer_id},
@@ -994,68 +1132,87 @@ class DynamoStore:
             ":nowIso": {"S": now_iso},
             ":one": {"N": "1"},
         }
+        if request_id is not None:
+            upd_set += ", lastRequestId = :reqId"
+            vals[":reqId"] = {"S": request_id}
         if lease_exp is not None:
             cond += " AND leaseExpiresAt >= :now"
             vals[":now"] = {"N": str(now_epoch)}
 
+        expected_claim = copy.deepcopy(claim)
+        expected_claim["status"] = ClaimStatus.IN_TRANSIT
+        expected_claim["version"] = current_ver + 1
+        expected_claim["leaseExpiresAt"] = None
+        expected_claim["pickedUpAt"] = now_iso
+        if request_id is not None:
+            expected_claim["lastRequestId"] = request_id
+
+        tx_items: list[dict[str, Any]] = [
+            {
+                "Update": {
+                    "TableName": self._claims_name,
+                    "Key": {"claimId": {"S": claim_id}},
+                    "ConditionExpression": cond,
+                    "UpdateExpression": f"SET {upd_set} ADD #v :one REMOVE leaseExpiresAt",
+                    "ExpressionAttributeNames": {"#s": "status", "#v": "version"},
+                    "ExpressionAttributeValues": vals,
+                }
+            },
+            {
+                "Update": {
+                    "TableName": self._bundles_name,
+                    "Key": {"bundleId": {"S": claim["bundleId"]}},
+                    "ConditionExpression": "#s = :claimed AND claimId = :cid",
+                    "UpdateExpression": "SET #s = :transit ADD #v :one REMOVE leaseExpiresAt",
+                    "ExpressionAttributeNames": {"#s": "status", "#v": "version"},
+                    "ExpressionAttributeValues": {
+                        ":claimed": {"S": BundleStatus.CLAIMED},
+                        ":cid": {"S": claim_id},
+                        ":transit": {"S": BundleStatus.IN_TRANSIT},
+                        ":one": {"N": "1"},
+                    },
+                }
+            },
+            {
+                "Update": {
+                    "TableName": self._points_name,
+                    "Key": {"pointId": {"S": bundle["pointId"]}},
+                    "ConditionExpression": "reservedBlankets >= :b AND reservedJackets >= :j",
+                    "UpdateExpression": (
+                        "ADD reservedBlankets :negB, reservedJackets :negJ, "
+                        "inTransitBlankets :b, inTransitJackets :j"
+                    ),
+                    "ExpressionAttributeValues": {
+                        ":b": {"N": str(qty_b)},
+                        ":j": {"N": str(qty_j)},
+                        ":negB": {"N": str(-qty_b)},
+                        ":negJ": {"N": str(-qty_j)},
+                    },
+                }
+            },
+            {
+                "Put": {
+                    "TableName": self._ledger_name,
+                    "Item": self._serialize_item(ledger_entry),
+                }
+            },
+        ]
+        idem_put = (
+            self._build_idempotency_put(idempotency_key, "PICKUP", claim_id, expected_claim, now_epoch)
+            if idempotency_key
+            else None
+        )
+        if idem_put is not None:
+            tx_items.append(idem_put)
+
         try:
-            self._client.transact_write_items(
-                TransactItems=[
-                    {
-                        "Update": {
-                            "TableName": self._claims_name,
-                            "Key": {"claimId": {"S": claim_id}},
-                            "ConditionExpression": cond,
-                            "UpdateExpression": (
-                                "SET #s = :transit, pickedUpAt = :nowIso ADD #v :one REMOVE leaseExpiresAt"
-                            ),
-                            "ExpressionAttributeNames": {"#s": "status", "#v": "version"},
-                            "ExpressionAttributeValues": vals,
-                        }
-                    },
-                    {
-                        "Update": {
-                            "TableName": self._bundles_name,
-                            "Key": {"bundleId": {"S": claim["bundleId"]}},
-                            "ConditionExpression": "#s = :claimed AND claimId = :cid",
-                            "UpdateExpression": "SET #s = :transit ADD #v :one REMOVE leaseExpiresAt",
-                            "ExpressionAttributeNames": {"#s": "status", "#v": "version"},
-                            "ExpressionAttributeValues": {
-                                ":claimed": {"S": BundleStatus.CLAIMED},
-                                ":cid": {"S": claim_id},
-                                ":transit": {"S": BundleStatus.IN_TRANSIT},
-                                ":one": {"N": "1"},
-                            },
-                        }
-                    },
-                    {
-                        "Update": {
-                            "TableName": self._points_name,
-                            "Key": {"pointId": {"S": bundle["pointId"]}},
-                            "ConditionExpression": "reservedBlankets >= :b AND reservedJackets >= :j",
-                            "UpdateExpression": (
-                                "ADD reservedBlankets :negB, reservedJackets :negJ, "
-                                "inTransitBlankets :b, inTransitJackets :j"
-                            ),
-                            "ExpressionAttributeValues": {
-                                ":b": {"N": str(qty_b)},
-                                ":j": {"N": str(qty_j)},
-                                ":negB": {"N": str(-qty_b)},
-                                ":negJ": {"N": str(-qty_j)},
-                            },
-                        }
-                    },
-                    {
-                        "Put": {
-                            "TableName": self._ledger_name,
-                            "Item": self._serialize_item(ledger_entry),
-                        }
-                    },
-                ]
-            )
+            self._client.transact_write_items(TransactItems=tx_items)
             return self.get_claim(claim_id)
         except self._client_error as exc:
             if exc.response["Error"]["Code"] == "TransactionCanceledException":
+                replay = self._get_idempotency(idempotency_key, claim_id)
+                if replay is not None:
+                    return replay
                 raise ConflictError(f"Cannot pick up claim {claim_id} (state or version changed).") from exc
             raise
 
@@ -1067,7 +1224,13 @@ class DynamoStore:
         ledger_entry: dict[str, Any],
         now_epoch: int,
         cleanup_ttl_epoch: int,
+        idempotency_key: str | None = None,
+        request_id: str | None = None,
     ) -> dict[str, Any]:
+        replay = self._get_idempotency(idempotency_key, claim_id)
+        if replay is not None:
+            return replay
+
         claim = self.get_claim(claim_id)
         if claim["status"] not in (ClaimStatus.CLAIMED, ClaimStatus.IN_TRANSIT):
             raise ConflictError(f"Claim {claim_id} cannot be delivered from status {claim['status']}.")
@@ -1090,6 +1253,7 @@ class DynamoStore:
         expected_status = claim["status"]
 
         claim_cond = "#s = :expectedStatus AND #v = :ver AND volunteerId = :vol"
+        upd_set = "#s = :deliv, deliveredAt = :nowIso, ttlEpoch = :ttl"
         claim_vals: dict[str, Any] = {
             ":expectedStatus": {"S": expected_status},
             ":ver": {"N": str(expected_version)},
@@ -1099,6 +1263,9 @@ class DynamoStore:
             ":ttl": {"N": str(cleanup_ttl_epoch)},
             ":one": {"N": "1"},
         }
+        if request_id is not None:
+            upd_set += ", lastRequestId = :reqId"
+            claim_vals[":reqId"] = {"S": request_id}
         if expected_status == ClaimStatus.CLAIMED and claim.get("leaseExpiresAt") is not None:
             claim_cond += " AND leaseExpiresAt >= :now"
             claim_vals[":now"] = {"N": str(now_epoch)}
@@ -1116,78 +1283,99 @@ class DynamoStore:
                 "deliveredBlankets :b, deliveredJackets :j"
             )
 
+        expected_claim = copy.deepcopy(claim)
+        expected_claim["status"] = ClaimStatus.DELIVERED
+        expected_claim["version"] = current_ver + 1
+        expected_claim["deliveredAt"] = now_iso
+        expected_claim["leaseExpiresAt"] = None
+        expected_claim["pendingReroute"] = None
+        expected_claim["reroutePrompt"] = None
+        expected_claim["ttlEpoch"] = cleanup_ttl_epoch
+        if request_id is not None:
+            expected_claim["lastRequestId"] = request_id
+
+        tx_items: list[dict[str, Any]] = [
+            {
+                "Update": {
+                    "TableName": self._claims_name,
+                    "Key": {"claimId": {"S": claim_id}},
+                    "ConditionExpression": claim_cond,
+                    "UpdateExpression": (
+                        f"SET {upd_set} ADD #v :one "
+                        "REMOVE leaseExpiresAt, pendingReroute, reroutePrompt"
+                    ),
+                    "ExpressionAttributeNames": {"#s": "status", "#v": "version"},
+                    "ExpressionAttributeValues": claim_vals,
+                }
+            },
+            {
+                "Update": {
+                    "TableName": self._bundles_name,
+                    "Key": {"bundleId": {"S": claim["bundleId"]}},
+                    "ConditionExpression": "claimId = :cid",
+                    "UpdateExpression": "SET #s = :deliv ADD #v :one REMOVE leaseExpiresAt",
+                    "ExpressionAttributeNames": {"#s": "status", "#v": "version"},
+                    "ExpressionAttributeValues": {
+                        ":cid": {"S": claim_id},
+                        ":deliv": {"S": BundleStatus.DELIVERED},
+                        ":one": {"N": "1"},
+                    },
+                }
+            },
+            {
+                "Update": {
+                    "TableName": self._points_name,
+                    "Key": {"pointId": {"S": bundle["pointId"]}},
+                    "ConditionExpression": point_cond,
+                    "UpdateExpression": point_upd,
+                    "ExpressionAttributeValues": {
+                        ":b": {"N": str(qty_b)},
+                        ":j": {"N": str(qty_j)},
+                        ":negB": {"N": str(-qty_b)},
+                        ":negJ": {"N": str(-qty_j)},
+                    },
+                }
+            },
+            {
+                "Update": {
+                    "TableName": self._shelters_name,
+                    "Key": {"shelterId": {"S": claim["targetShelterId"]}},
+                    "ConditionExpression": "blanketsCommitted >= :b AND jacketsCommitted >= :j",
+                    "UpdateExpression": (
+                        "ADD blanketsCommitted :negB, jacketsCommitted :negJ, "
+                        "blanketsDelivered :b, jacketsDelivered :j"
+                    ),
+                    "ExpressionAttributeValues": {
+                        ":negB": {"N": str(-qty_b)},
+                        ":negJ": {"N": str(-qty_j)},
+                        ":b": {"N": str(qty_b)},
+                        ":j": {"N": str(qty_j)},
+                    },
+                }
+            },
+            {
+                "Put": {
+                    "TableName": self._ledger_name,
+                    "Item": self._serialize_item(ledger_entry),
+                }
+            },
+        ]
+        idem_put = (
+            self._build_idempotency_put(idempotency_key, "DELIVER", claim_id, expected_claim, now_epoch)
+            if idempotency_key
+            else None
+        )
+        if idem_put is not None:
+            tx_items.append(idem_put)
+
         try:
-            self._client.transact_write_items(
-                TransactItems=[
-                    {
-                        "Update": {
-                            "TableName": self._claims_name,
-                            "Key": {"claimId": {"S": claim_id}},
-                            "ConditionExpression": claim_cond,
-                            "UpdateExpression": (
-                                "SET #s = :deliv, deliveredAt = :nowIso, ttlEpoch = :ttl ADD #v :one "
-                                "REMOVE leaseExpiresAt, pendingReroute, reroutePrompt"
-                            ),
-                            "ExpressionAttributeNames": {"#s": "status", "#v": "version"},
-                            "ExpressionAttributeValues": claim_vals,
-                        }
-                    },
-                    {
-                        "Update": {
-                            "TableName": self._bundles_name,
-                            "Key": {"bundleId": {"S": claim["bundleId"]}},
-                            "ConditionExpression": "claimId = :cid",
-                            "UpdateExpression": "SET #s = :deliv ADD #v :one REMOVE leaseExpiresAt",
-                            "ExpressionAttributeNames": {"#s": "status", "#v": "version"},
-                            "ExpressionAttributeValues": {
-                                ":cid": {"S": claim_id},
-                                ":deliv": {"S": BundleStatus.DELIVERED},
-                                ":one": {"N": "1"},
-                            },
-                        }
-                    },
-                    {
-                        "Update": {
-                            "TableName": self._points_name,
-                            "Key": {"pointId": {"S": bundle["pointId"]}},
-                            "ConditionExpression": point_cond,
-                            "UpdateExpression": point_upd,
-                            "ExpressionAttributeValues": {
-                                ":b": {"N": str(qty_b)},
-                                ":j": {"N": str(qty_j)},
-                                ":negB": {"N": str(-qty_b)},
-                                ":negJ": {"N": str(-qty_j)},
-                            },
-                        }
-                    },
-                    {
-                        "Update": {
-                            "TableName": self._shelters_name,
-                            "Key": {"shelterId": {"S": claim["targetShelterId"]}},
-                            "ConditionExpression": "blanketsCommitted >= :b AND jacketsCommitted >= :j",
-                            "UpdateExpression": (
-                                "ADD blanketsCommitted :negB, jacketsCommitted :negJ, "
-                                "blanketsDelivered :b, jacketsDelivered :j"
-                            ),
-                            "ExpressionAttributeValues": {
-                                ":negB": {"N": str(-qty_b)},
-                                ":negJ": {"N": str(-qty_j)},
-                                ":b": {"N": str(qty_b)},
-                                ":j": {"N": str(qty_j)},
-                            },
-                        }
-                    },
-                    {
-                        "Put": {
-                            "TableName": self._ledger_name,
-                            "Item": self._serialize_item(ledger_entry),
-                        }
-                    },
-                ]
-            )
+            self._client.transact_write_items(TransactItems=tx_items)
             return self.get_claim(claim_id)
         except self._client_error as exc:
             if exc.response["Error"]["Code"] == "TransactionCanceledException":
+                replay = self._get_idempotency(idempotency_key, claim_id)
+                if replay is not None:
+                    return replay
                 raise ConflictError(
                     f"Cannot deliver claim {claim_id} (stale version or state changed). Refresh and retry."
                 ) from exc
@@ -1201,7 +1389,13 @@ class DynamoStore:
         expected_version: int,
         ledger_entry: dict[str, Any],
         now_epoch: int,
+        idempotency_key: str | None = None,
+        request_id: str | None = None,
     ) -> dict[str, Any]:
+        replay = self._get_idempotency(idempotency_key, claim_id)
+        if replay is not None:
+            return replay
+
         claim = self.get_claim(claim_id)
         if claim["status"] not in (ClaimStatus.CLAIMED, ClaimStatus.IN_TRANSIT):
             raise ConflictError(f"Claim {claim_id} is {claim['status']} and cannot be rerouted.")
@@ -1227,6 +1421,7 @@ class DynamoStore:
         expected_status = claim["status"]
 
         claim_cond = "#s = :expectedStatus AND #v = :ver AND volunteerId = :vol"
+        upd_set = "targetShelterId = :newS, previousShelterId = :oldS"
         claim_vals: dict[str, Any] = {
             ":expectedStatus": {"S": expected_status},
             ":ver": {"N": str(expected_version)},
@@ -1235,73 +1430,94 @@ class DynamoStore:
             ":oldS": {"S": claim["targetShelterId"]},
             ":one": {"N": "1"},
         }
+        if request_id is not None:
+            upd_set += ", lastRequestId = :reqId"
+            claim_vals[":reqId"] = {"S": request_id}
         if expected_status == ClaimStatus.CLAIMED and claim.get("leaseExpiresAt") is not None:
             claim_cond += " AND leaseExpiresAt >= :now"
             claim_vals[":now"] = {"N": str(now_epoch)}
 
+        expected_claim = copy.deepcopy(claim)
+        expected_claim["previousShelterId"] = claim["targetShelterId"]
+        expected_claim["targetShelterId"] = new_shelter_id
+        expected_claim["version"] = current_ver + 1
+        expected_claim["pendingReroute"] = None
+        expected_claim["reroutePrompt"] = None
+        if request_id is not None:
+            expected_claim["lastRequestId"] = request_id
+
+        tx_items: list[dict[str, Any]] = [
+            {
+                "Update": {
+                    "TableName": self._claims_name,
+                    "Key": {"claimId": {"S": claim_id}},
+                    "ConditionExpression": claim_cond,
+                    "UpdateExpression": (
+                        f"SET {upd_set} ADD #v :one REMOVE pendingReroute, reroutePrompt"
+                    ),
+                    "ExpressionAttributeNames": {"#s": "status", "#v": "version"},
+                    "ExpressionAttributeValues": claim_vals,
+                }
+            },
+            {
+                "Update": {
+                    "TableName": self._bundles_name,
+                    "Key": {"bundleId": {"S": claim["bundleId"]}},
+                    "ConditionExpression": "claimId = :cid",
+                    "UpdateExpression": "ADD #v :one",
+                    "ExpressionAttributeNames": {"#v": "version"},
+                    "ExpressionAttributeValues": {":cid": {"S": claim_id}, ":one": {"N": "1"}},
+                }
+            },
+            {
+                "Update": {
+                    "TableName": self._shelters_name,
+                    "Key": {"shelterId": {"S": claim["targetShelterId"]}},
+                    "ConditionExpression": "blanketsCommitted >= :b AND jacketsCommitted >= :j",
+                    "UpdateExpression": "ADD blanketsCommitted :negB, jacketsCommitted :negJ",
+                    "ExpressionAttributeValues": {
+                        ":b": {"N": str(qty_b)},
+                        ":j": {"N": str(qty_j)},
+                        ":negB": {"N": str(-qty_b)},
+                        ":negJ": {"N": str(-qty_j)},
+                    },
+                }
+            },
+            {
+                "Update": {
+                    "TableName": self._shelters_name,
+                    "Key": {"shelterId": {"S": new_shelter_id}},
+                    "ConditionExpression": "attribute_exists(shelterId)",
+                    "UpdateExpression": "ADD blanketsCommitted :b, jacketsCommitted :j",
+                    "ExpressionAttributeValues": {
+                        ":b": {"N": str(qty_b)},
+                        ":j": {"N": str(qty_j)},
+                    },
+                }
+            },
+            {
+                "Put": {
+                    "TableName": self._ledger_name,
+                    "Item": self._serialize_item(ledger_entry),
+                }
+            },
+        ]
+        idem_put = (
+            self._build_idempotency_put(idempotency_key, "REROUTE", claim_id, expected_claim, now_epoch)
+            if idempotency_key
+            else None
+        )
+        if idem_put is not None:
+            tx_items.append(idem_put)
+
         try:
-            self._client.transact_write_items(
-                TransactItems=[
-                    {
-                        "Update": {
-                            "TableName": self._claims_name,
-                            "Key": {"claimId": {"S": claim_id}},
-                            "ConditionExpression": claim_cond,
-                            "UpdateExpression": (
-                                "SET targetShelterId = :newS, previousShelterId = :oldS "
-                                "ADD #v :one REMOVE pendingReroute, reroutePrompt"
-                            ),
-                            "ExpressionAttributeNames": {"#s": "status", "#v": "version"},
-                            "ExpressionAttributeValues": claim_vals,
-                        }
-                    },
-                    {
-                        "Update": {
-                            "TableName": self._bundles_name,
-                            "Key": {"bundleId": {"S": claim["bundleId"]}},
-                            "ConditionExpression": "claimId = :cid",
-                            "UpdateExpression": "ADD #v :one",
-                            "ExpressionAttributeNames": {"#v": "version"},
-                            "ExpressionAttributeValues": {":cid": {"S": claim_id}, ":one": {"N": "1"}},
-                        }
-                    },
-                    {
-                        "Update": {
-                            "TableName": self._shelters_name,
-                            "Key": {"shelterId": {"S": claim["targetShelterId"]}},
-                            "ConditionExpression": "blanketsCommitted >= :b AND jacketsCommitted >= :j",
-                            "UpdateExpression": "ADD blanketsCommitted :negB, jacketsCommitted :negJ",
-                            "ExpressionAttributeValues": {
-                                ":b": {"N": str(qty_b)},
-                                ":j": {"N": str(qty_j)},
-                                ":negB": {"N": str(-qty_b)},
-                                ":negJ": {"N": str(-qty_j)},
-                            },
-                        }
-                    },
-                    {
-                        "Update": {
-                            "TableName": self._shelters_name,
-                            "Key": {"shelterId": {"S": new_shelter_id}},
-                            "ConditionExpression": "attribute_exists(shelterId)",
-                            "UpdateExpression": "ADD blanketsCommitted :b, jacketsCommitted :j",
-                            "ExpressionAttributeValues": {
-                                ":b": {"N": str(qty_b)},
-                                ":j": {"N": str(qty_j)},
-                            },
-                        }
-                    },
-                    {
-                        "Put": {
-                            "TableName": self._ledger_name,
-                            "Item": self._serialize_item(ledger_entry),
-                        }
-                    },
-                ]
-            )
+            self._client.transact_write_items(TransactItems=tx_items)
             return self.get_claim(claim_id)
         except self._client_error as exc:
             if exc.response["Error"]["Code"] == "TransactionCanceledException":
+                replay = self._get_idempotency(idempotency_key, claim_id)
+                if replay is not None:
+                    return replay
                 raise ConflictError(
                     f"Cannot reroute claim {claim_id} (stale version or state changed). Refresh and retry."
                 ) from exc
@@ -1315,7 +1531,14 @@ class DynamoStore:
         cleanup_ttl_epoch: int,
         volunteer_id: str | None = None,
         expected_version: int | None = None,
+        now_epoch: int | None = None,
+        idempotency_key: str | None = None,
+        request_id: str | None = None,
     ) -> dict[str, Any]:
+        replay = self._get_idempotency(idempotency_key, claim_id)
+        if replay is not None:
+            return replay
+
         claim = self.get_claim(claim_id)
         if next_claim_status == ClaimStatus.EXPIRED:
             if claim["status"] != ClaimStatus.CLAIMED:
@@ -1337,6 +1560,7 @@ class DynamoStore:
         expected_status = claim["status"]
 
         claim_cond = "#s = :expectedStatus AND #v = :ver"
+        upd_set = "#s = :next, ttlEpoch = :ttl"
         claim_vals: dict[str, Any] = {
             ":expectedStatus": {"S": expected_status},
             ":ver": {"N": str(current_ver)},
@@ -1347,6 +1571,9 @@ class DynamoStore:
         if volunteer_id is not None:
             claim_cond += " AND volunteerId = :vol"
             claim_vals[":vol"] = {"S": volunteer_id}
+        if request_id is not None:
+            upd_set += ", lastRequestId = :reqId"
+            claim_vals[":reqId"] = {"S": request_id}
 
         if expected_status == ClaimStatus.CLAIMED:
             point_cond = "reservedBlankets >= :b AND reservedJackets >= :j"
@@ -1361,77 +1588,103 @@ class DynamoStore:
                 "availableBlankets :b, availableJackets :j"
             )
 
-        try:
-            self._client.transact_write_items(
-                TransactItems=[
-                    {
-                        "Update": {
-                            "TableName": self._claims_name,
-                            "Key": {"claimId": {"S": claim_id}},
-                            "ConditionExpression": claim_cond,
-                            "UpdateExpression": (
-                                "SET #s = :next, ttlEpoch = :ttl ADD #v :one "
-                                "REMOVE leaseExpiresAt, pendingReroute, reroutePrompt"
-                            ),
-                            "ExpressionAttributeNames": {"#s": "status", "#v": "version"},
-                            "ExpressionAttributeValues": claim_vals,
-                        }
+        expected_claim = copy.deepcopy(claim)
+        expected_claim["status"] = next_claim_status
+        expected_claim["version"] = current_ver + 1
+        expected_claim["leaseExpiresAt"] = None
+        expected_claim["pendingReroute"] = None
+        expected_claim["reroutePrompt"] = None
+        expected_claim["ttlEpoch"] = cleanup_ttl_epoch
+        if request_id is not None:
+            expected_claim["lastRequestId"] = request_id
+
+        tx_items: list[dict[str, Any]] = [
+            {
+                "Update": {
+                    "TableName": self._claims_name,
+                    "Key": {"claimId": {"S": claim_id}},
+                    "ConditionExpression": claim_cond,
+                    "UpdateExpression": (
+                        f"SET {upd_set} ADD #v :one "
+                        "REMOVE leaseExpiresAt, pendingReroute, reroutePrompt"
+                    ),
+                    "ExpressionAttributeNames": {"#s": "status", "#v": "version"},
+                    "ExpressionAttributeValues": claim_vals,
+                }
+            },
+            {
+                "Update": {
+                    "TableName": self._bundles_name,
+                    "Key": {"bundleId": {"S": claim["bundleId"]}},
+                    "ConditionExpression": "claimId = :cid",
+                    "UpdateExpression": (
+                        "SET #s = :avail ADD #v :one REMOVE claimedBy, claimId, leaseExpiresAt"
+                    ),
+                    "ExpressionAttributeNames": {"#s": "status", "#v": "version"},
+                    "ExpressionAttributeValues": {
+                        ":cid": {"S": claim_id},
+                        ":avail": {"S": BundleStatus.AVAILABLE},
+                        ":one": {"N": "1"},
                     },
-                    {
-                        "Update": {
-                            "TableName": self._bundles_name,
-                            "Key": {"bundleId": {"S": claim["bundleId"]}},
-                            "ConditionExpression": "claimId = :cid",
-                            "UpdateExpression": (
-                                "SET #s = :avail ADD #v :one REMOVE claimedBy, claimId, leaseExpiresAt"
-                            ),
-                            "ExpressionAttributeNames": {"#s": "status", "#v": "version"},
-                            "ExpressionAttributeValues": {
-                                ":cid": {"S": claim_id},
-                                ":avail": {"S": BundleStatus.AVAILABLE},
-                                ":one": {"N": "1"},
-                            },
-                        }
+                }
+            },
+            {
+                "Update": {
+                    "TableName": self._points_name,
+                    "Key": {"pointId": {"S": bundle["pointId"]}},
+                    "ConditionExpression": point_cond,
+                    "UpdateExpression": point_upd,
+                    "ExpressionAttributeValues": {
+                        ":negB": {"N": str(-qty_b)},
+                        ":negJ": {"N": str(-qty_j)},
+                        ":b": {"N": str(qty_b)},
+                        ":j": {"N": str(qty_j)},
                     },
-                    {
-                        "Update": {
-                            "TableName": self._points_name,
-                            "Key": {"pointId": {"S": bundle["pointId"]}},
-                            "ConditionExpression": point_cond,
-                            "UpdateExpression": point_upd,
-                            "ExpressionAttributeValues": {
-                                ":negB": {"N": str(-qty_b)},
-                                ":negJ": {"N": str(-qty_j)},
-                                ":b": {"N": str(qty_b)},
-                                ":j": {"N": str(qty_j)},
-                            },
-                        }
+                }
+            },
+            {
+                "Update": {
+                    "TableName": self._shelters_name,
+                    "Key": {"shelterId": {"S": claim["targetShelterId"]}},
+                    "ConditionExpression": "blanketsCommitted >= :b AND jacketsCommitted >= :j",
+                    "UpdateExpression": "ADD blanketsCommitted :negB, jacketsCommitted :negJ",
+                    "ExpressionAttributeValues": {
+                        ":b": {"N": str(qty_b)},
+                        ":j": {"N": str(qty_j)},
+                        ":negB": {"N": str(-qty_b)},
+                        ":negJ": {"N": str(-qty_j)},
                     },
-                    {
-                        "Update": {
-                            "TableName": self._shelters_name,
-                            "Key": {"shelterId": {"S": claim["targetShelterId"]}},
-                            "ConditionExpression": "blanketsCommitted >= :b AND jacketsCommitted >= :j",
-                            "UpdateExpression": "ADD blanketsCommitted :negB, jacketsCommitted :negJ",
-                            "ExpressionAttributeValues": {
-                                ":b": {"N": str(qty_b)},
-                                ":j": {"N": str(qty_j)},
-                                ":negB": {"N": str(-qty_b)},
-                                ":negJ": {"N": str(-qty_j)},
-                            },
-                        }
-                    },
-                    {
-                        "Put": {
-                            "TableName": self._ledger_name,
-                            "Item": self._serialize_item(ledger_entry),
-                        }
-                    },
-                ]
+                }
+            },
+            {
+                "Put": {
+                    "TableName": self._ledger_name,
+                    "Item": self._serialize_item(ledger_entry),
+                }
+            },
+        ]
+        idem_put = (
+            self._build_idempotency_put(
+                idempotency_key,
+                "RETURN",
+                claim_id,
+                expected_claim,
+                now_epoch if now_epoch is not None else int(time.time()),
             )
+            if idempotency_key
+            else None
+        )
+        if idem_put is not None:
+            tx_items.append(idem_put)
+
+        try:
+            self._client.transact_write_items(TransactItems=tx_items)
             return self.get_claim(claim_id)
         except self._client_error as exc:
             if exc.response["Error"]["Code"] == "TransactionCanceledException":
+                replay = self._get_idempotency(idempotency_key, claim_id)
+                if replay is not None:
+                    return replay
                 raise ConflictError(
                     f"Claim {claim_id} could not be updated (stale version or already finalized)."
                 ) from exc
@@ -1529,11 +1782,14 @@ class DynamoStore:
 
     def reset_seed(self) -> None:
         seed = build_seed_data()
-        for table, key_name in [
+        tables_to_clear: list[tuple[Any, str]] = [
             (self._claims, "claimId"),
             (self._bundles, "bundleId"),
             (self._ledger, "entryId"),
-        ]:
+        ]
+        if self._idempotency is not None:
+            tables_to_clear.append((self._idempotency, "requestId"))
+        for table, key_name in tables_to_clear:
             for item in self._scan_all(table):
                 table.delete_item(Key={key_name: item[key_name]})
         for table, items in [

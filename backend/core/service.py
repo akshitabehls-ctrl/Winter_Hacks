@@ -126,12 +126,16 @@ class BlanketRunService:
         shelter_id: str,
         expected_version: int | None = None,  # Ignored: claims guard on status/lease only
         lease_seconds: int = 1200,
+        request_id: str | None = None,
     ) -> dict[str, Any]:
         del expected_version
         if not volunteer_id.strip():
             raise ValidationError("volunteerId is required")
         if lease_seconds <= 0:
             raise ValidationError("leaseSeconds must be positive")
+
+        req_id = (request_id or "").strip() or None
+        idem_key = f"CLAIM:{req_id}" if req_id else None
 
         now_epoch = self._now_epoch()
         lease_expires_at = now_epoch + int(lease_seconds)
@@ -148,6 +152,8 @@ class BlanketRunService:
             "jackets": int(bundle["jackets"]),
             "status": ClaimStatus.CLAIMED,
             "version": 1,
+            "requestId": req_id,
+            "lastRequestId": req_id,
             "leaseExpiresAt": lease_expires_at,
             "ttlEpoch": None,
             "createdAt": utc_now_iso(),
@@ -168,6 +174,7 @@ class BlanketRunService:
                 "claimId": claim["claimId"],
                 "shelterId": shelter_id,
                 "leaseExpiresAt": lease_expires_at,
+                "requestId": req_id,
             },
         }
 
@@ -200,6 +207,7 @@ class BlanketRunService:
                 lease_expires_at=lease_expires_at,
                 cleanup_ttl_epoch=cleanup_ttl_epoch,
                 expired_ledger_factory=_make_expired_ledger,
+                idempotency_key=idem_key,
             )
             self._emit_state(LedgerEvent.CLAIM, {"claim": created})
             return created
@@ -227,7 +235,10 @@ class BlanketRunService:
         claim_id: str,
         volunteer_id: str,
         expected_version: int | None = None,
+        request_id: str | None = None,
     ) -> dict[str, Any]:
+        req_id = (request_id or "").strip() or None
+        idem_key = f"PICKUP:{claim_id}:{req_id}" if req_id else None
         now_epoch = self._now_epoch()
         ledger = {
             "entryId": new_id("LED"),
@@ -235,7 +246,7 @@ class BlanketRunService:
             "timestamp": utc_now_iso(),
             "actor": volunteer_id,
             "summary": f"{volunteer_id} confirmed pickup for {claim_id} (now IN_TRANSIT).",
-            "details": {"claimId": claim_id},
+            "details": {"claimId": claim_id, "requestId": req_id},
         }
         claim = self.store.tx_pickup_claim(
             claim_id=claim_id,
@@ -243,6 +254,8 @@ class BlanketRunService:
             ledger_entry=ledger,
             now_epoch=now_epoch,
             expected_version=expected_version,
+            idempotency_key=idem_key,
+            request_id=req_id,
         )
         self._emit_state(LedgerEvent.PICKUP_CONFIRMED, {"claim": claim})
         return claim
@@ -252,9 +265,12 @@ class BlanketRunService:
         claim_id: str,
         volunteer_id: str,
         expected_version: int | None = None,
+        request_id: str | None = None,
     ) -> dict[str, Any]:
         if expected_version is None:
             raise ValidationError("version (expectedVersion) is required when marking a claim DELIVERED.")
+        req_id = (request_id or "").strip() or None
+        idem_key = f"DELIVER:{claim_id}:{req_id}" if req_id else None
         now_epoch = self._now_epoch()
         cleanup_ttl_epoch = now_epoch + CLEANUP_TTL_SECONDS
         ledger = {
@@ -263,7 +279,7 @@ class BlanketRunService:
             "timestamp": utc_now_iso(),
             "actor": volunteer_id,
             "summary": f"{volunteer_id} delivered {claim_id} — stock & shelter fulfillment updated.",
-            "details": {"claimId": claim_id},
+            "details": {"claimId": claim_id, "requestId": req_id},
         }
         claim = self.store.tx_deliver_claim(
             claim_id=claim_id,
@@ -272,6 +288,8 @@ class BlanketRunService:
             ledger_entry=ledger,
             now_epoch=now_epoch,
             cleanup_ttl_epoch=cleanup_ttl_epoch,
+            idempotency_key=idem_key,
+            request_id=req_id,
         )
         self._emit_state(LedgerEvent.DELIVERED, {"claim": claim})
         return claim
@@ -282,9 +300,12 @@ class BlanketRunService:
         new_shelter_id: str,
         volunteer_id: str,
         expected_version: int | None = None,
+        request_id: str | None = None,
     ) -> dict[str, Any]:
         if expected_version is None:
             raise ValidationError("version (expectedVersion) is required when rerouting a claim.")
+        req_id = (request_id or "").strip() or None
+        idem_key = f"REROUTE:{claim_id}:{req_id}" if req_id else None
         now_epoch = self._now_epoch()
         ledger = {
             "entryId": new_id("LED"),
@@ -292,7 +313,7 @@ class BlanketRunService:
             "timestamp": utc_now_iso(),
             "actor": volunteer_id,
             "summary": f"{volunteer_id} accepted mid-route reroute of {claim_id} to {new_shelter_id}.",
-            "details": {"claimId": claim_id, "newShelterId": new_shelter_id},
+            "details": {"claimId": claim_id, "newShelterId": new_shelter_id, "requestId": req_id},
         }
         claim = self.store.tx_reroute_claim(
             claim_id=claim_id,
@@ -301,6 +322,8 @@ class BlanketRunService:
             expected_version=int(expected_version),
             ledger_entry=ledger,
             now_epoch=now_epoch,
+            idempotency_key=idem_key,
+            request_id=req_id,
         )
         self._emit_state(LedgerEvent.MIDROUTE_REROUTE, {"claim": claim})
         return claim
@@ -310,9 +333,12 @@ class BlanketRunService:
         claim_id: str,
         volunteer_id: str,
         expected_version: int | None = None,
+        request_id: str | None = None,
     ) -> dict[str, Any]:
         if expected_version is None:
             raise ValidationError("version (expectedVersion) is required when returning a claim to hub.")
+        req_id = (request_id or "").strip() or None
+        idem_key = f"RETURN:{claim_id}:{req_id}" if req_id else None
         claim = self.store.get_claim(claim_id)
         if claim["volunteerId"] != volunteer_id:
             raise ConflictError(f"Claim {claim_id} belongs to {claim['volunteerId']}.")
@@ -324,7 +350,7 @@ class BlanketRunService:
             "timestamp": utc_now_iso(),
             "actor": volunteer_id,
             "summary": f"{volunteer_id} returned {claim_id} ({claim['bundleId']}) to collection hub.",
-            "details": {"claimId": claim_id, "bundleId": claim["bundleId"]},
+            "details": {"claimId": claim_id, "bundleId": claim["bundleId"], "requestId": req_id},
         }
         returned = self.store.tx_return_or_expire_claim(
             claim_id=claim_id,
@@ -333,6 +359,9 @@ class BlanketRunService:
             cleanup_ttl_epoch=cleanup_ttl_epoch,
             volunteer_id=volunteer_id,
             expected_version=int(expected_version),
+            now_epoch=now_epoch,
+            idempotency_key=idem_key,
+            request_id=req_id,
         )
         self._emit_state(LedgerEvent.RETURN_TO_HUB, {"claim": returned})
         return returned

@@ -64,31 +64,53 @@ def lambda_handler(event: dict[str, Any], _context: Any, service: BlanketRunServ
                 volunteer_id=body["volunteerId"],
                 shelter_id=body["shelterId"],
                 lease_seconds=int(body.get("leaseSeconds", 1200)),
+                request_id=body.get("requestId"),
             )
             return _resp(200, {"claim": claim, "state": svc.get_state()})
 
         if method == "POST" and "/claims/" in path and path.endswith("/pickup"):
             claim_id = params.get("claimId") or path.split("/")[-2]
             ver = body.get("version") if body.get("version") is not None else body.get("expectedVersion")
-            claim = svc.pickup_claim(claim_id, body["volunteerId"], expected_version=ver)
+            claim = svc.pickup_claim(
+                claim_id,
+                body["volunteerId"],
+                expected_version=ver,
+                request_id=body.get("requestId"),
+            )
             return _resp(200, {"claim": claim, "state": svc.get_state()})
 
         if method == "POST" and "/claims/" in path and path.endswith("/deliver"):
             claim_id = params.get("claimId") or path.split("/")[-2]
             ver = body.get("version") if body.get("version") is not None else body.get("expectedVersion")
-            claim = svc.deliver_claim(claim_id, body["volunteerId"], expected_version=ver)
+            claim = svc.deliver_claim(
+                claim_id,
+                body["volunteerId"],
+                expected_version=ver,
+                request_id=body.get("requestId"),
+            )
             return _resp(200, {"claim": claim, "state": svc.get_state()})
 
         if method == "POST" and "/claims/" in path and path.endswith("/reroute"):
             claim_id = params.get("claimId") or path.split("/")[-2]
             ver = body.get("version") if body.get("version") is not None else body.get("expectedVersion")
-            claim = svc.reroute_claim(claim_id, body["newShelterId"], body["volunteerId"], expected_version=ver)
+            claim = svc.reroute_claim(
+                claim_id,
+                body["newShelterId"],
+                body["volunteerId"],
+                expected_version=ver,
+                request_id=body.get("requestId"),
+            )
             return _resp(200, {"claim": claim, "state": svc.get_state()})
 
         if method == "POST" and "/claims/" in path and path.endswith("/return"):
             claim_id = params.get("claimId") or path.split("/")[-2]
             ver = body.get("version") if body.get("version") is not None else body.get("expectedVersion")
-            claim = svc.return_claim(claim_id, body["volunteerId"], expected_version=ver)
+            claim = svc.return_claim(
+                claim_id,
+                body["volunteerId"],
+                expected_version=ver,
+                request_id=body.get("requestId"),
+            )
             return _resp(200, {"claim": claim, "state": svc.get_state()})
 
         if method == "PATCH" and "/shelters/" in path and path.endswith("/needs"):

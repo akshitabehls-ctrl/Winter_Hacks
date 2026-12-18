@@ -19,6 +19,7 @@ Globals:
         SHELTERS_TABLE: !Ref SheltersTable
         CLAIMS_TABLE: !Ref ClaimsTable
         LEDGER_TABLE: !Ref StockLedgerTable
+        IDEMPOTENCY_TABLE: !Ref IdempotencyTable
         CONNECTIONS_TABLE: !Ref WsConnectionsTable
         WS_ENDPOINT: !Sub "https://${WebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/${WebSocketStage}"
 
@@ -93,6 +94,20 @@ Resources:
         - AttributeName: entryId
           KeyType: HASH
 
+  IdempotencyTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: requestId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: requestId
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: ttlEpoch
+        Enabled: true
+
   WsConnectionsTable:
     Type: AWS::DynamoDB::Table
     Properties:
@@ -142,6 +157,8 @@ Resources:
             TableName: !Ref ClaimsTable
         - DynamoDBCrudPolicy:
             TableName: !Ref StockLedgerTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref IdempotencyTable
         - DynamoDBReadPolicy:
             TableName: !Ref WsConnectionsTable
         - Statement:
@@ -225,6 +242,8 @@ Resources:
             TableName: !Ref ClaimsTable
         - DynamoDBCrudPolicy:
             TableName: !Ref StockLedgerTable
+        - DynamoDBCrudPolicy:
+            TableName: !Ref IdempotencyTable
         - DynamoDBReadPolicy:
             TableName: !Ref WsConnectionsTable
         - Statement:
