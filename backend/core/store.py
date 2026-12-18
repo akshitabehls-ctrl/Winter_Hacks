@@ -781,22 +781,35 @@ class DynamoStore:
         item.setdefault("deliveredJackets", 0)
         return item
 
-    def _scan_all(self, table: Any) -> list[dict[str, Any]]:
+    def _scan_all(self, table: Any, *, consistent_read: bool = True) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
-        resp = table.scan()
-        items.extend(self._from_ddb(i) for i in resp.get("Items", []))
-        while "LastEvaluatedKey" in resp:
-            resp = table.scan(ExclusiveStartKey=resp["LastEvaluatedKey"])
+        kwargs: dict[str, Any] = {"ConsistentRead": consistent_read}
+        while True:
+            resp = table.scan(**kwargs)
             items.extend(self._from_ddb(i) for i in resp.get("Items", []))
+            last_key = resp.get("LastEvaluatedKey")
+            if not last_key:
+                break
+            kwargs["ExclusiveStartKey"] = last_key
         return items
 
     def snapshot(self) -> dict[str, list[dict[str, Any]]]:
-        ledger = sorted(self._scan_all(self._ledger), key=lambda e: e.get("timestamp", ""), reverse=True)[:60]
+        ledger = sorted(
+            self._scan_all(self._ledger, consistent_read=True),
+            key=lambda e: e.get("timestamp", ""),
+            reverse=True,
+        )[:60]
         return {
-            "collectionPoints": [self._normalize_point(p) for p in self._scan_all(self._points)],
-            "bundles": [self._normalize_bundle(b) for b in self._scan_all(self._bundles)],
-            "shelters": self._scan_all(self._shelters),
-            "claims": [self._normalize_claim(c) for c in self._scan_all(self._claims)],
+            "collectionPoints": [
+                self._normalize_point(p) for p in self._scan_all(self._points, consistent_read=True)
+            ],
+            "bundles": [
+                self._normalize_bundle(b) for b in self._scan_all(self._bundles, consistent_read=True)
+            ],
+            "shelters": self._scan_all(self._shelters, consistent_read=True),
+            "claims": [
+                self._normalize_claim(c) for c in self._scan_all(self._claims, consistent_read=True)
+            ],
             "ledger": ledger,
         }
 

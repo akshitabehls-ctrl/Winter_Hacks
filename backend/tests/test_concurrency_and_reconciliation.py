@@ -957,3 +957,50 @@ def test_dynamo_transaction_conflict_exhausted_returns_409_and_conditional_does_
         assert cond_calls <= 2  # at most 1 state-flip recheck, zero TransactionConflict backoff sleeps
 
 
+def test_dynamo_snapshot_uses_consistent_read_and_paginates(monkeypatch: pytest.MonkeyPatch) -> None:
+    _setup_moto_env(monkeypatch)
+
+    with mock_aws():
+        _create_moto_tables()
+        store = DynamoStore()
+        store.reset_seed()
+
+        scan_calls: list[dict[str, Any]] = []
+
+        # Wrap every table's scan method; force multi-page pagination on BundlesTable
+        orig_bundles_scan = store._bundles.scan
+
+        def paginated_bundles_scan(**kwargs: Any) -> dict[str, Any]:
+            scan_calls.append({"table": "bundles", **kwargs})
+            return orig_bundles_scan(Limit=2, **kwargs)
+
+        monkeypatch.setattr(store._bundles, "scan", paginated_bundles_scan)
+
+        for name, tbl in [
+            ("points", store._points),
+            ("shelters", store._shelters),
+            ("claims", store._claims),
+            ("ledger", store._ledger),
+        ]:
+            orig_scan = tbl.scan
+
+            def make_spy(tname: str, fn: Any) -> Any:
+                def spy(**kwargs: Any) -> dict[str, Any]:
+                    scan_calls.append({"table": tname, **kwargs})
+                    return fn(**kwargs)
+
+                return spy
+
+            monkeypatch.setattr(tbl, "scan", make_spy(name, orig_scan))
+
+        snap = store.snapshot()
+        assert len(snap["bundles"]) == 5
+        bundle_scans = [c for c in scan_calls if c["table"] == "bundles"]
+        assert len(bundle_scans) >= 3  # 5 items at Limit=2 spans 3 pages
+        assert "ExclusiveStartKey" not in bundle_scans[0]
+        assert all("ExclusiveStartKey" in c for c in bundle_scans[1:])
+        # Every single scan call across all 5 tables used ConsistentRead=True
+        assert all(c.get("ConsistentRead") is True for c in scan_calls)
+
+
+
