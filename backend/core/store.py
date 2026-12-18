@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import random
 import threading
 import time
 import uuid
@@ -624,11 +625,16 @@ class MemoryStore:
 class DynamoStore:
     """Production AWS DynamoDB store using Conditional Writes and TransactWriteItems."""
 
-    def __init__(self) -> None:
+    TX_CONFLICT_MAX_RETRIES = 3
+    TX_CONFLICT_BACKOFF_MIN_S = 0.01
+    TX_CONFLICT_BACKOFF_MAX_S = 0.05
+
+    def __init__(self, sleep_fn: Callable[[float], None] | None = None) -> None:
         import boto3
         from botocore.exceptions import ClientError
 
         self._client_error = ClientError
+        self._sleep = sleep_fn or time.sleep
         self._ddb = boto3.resource("dynamodb")
         self._client = boto3.client("dynamodb")
         self._points_name = os.environ["COLLECTION_POINTS_TABLE"]
@@ -644,6 +650,59 @@ class DynamoStore:
         self._claims = self._ddb.Table(self._claims_name)
         self._ledger = self._ddb.Table(self._ledger_name)
         self._idempotency = self._ddb.Table(self._idempotency_name) if self._idempotency_name else None
+
+    @staticmethod
+    def _cancellation_codes(exc: Exception) -> list[str]:
+        resp = getattr(exc, "response", None) or {}
+        reasons = resp.get("CancellationReasons") or (resp.get("Error") or {}).get("CancellationReasons") or []
+        return [str(r.get("Code", "")) for r in reasons if isinstance(r, dict) and r.get("Code")]
+
+    def _run_tx_with_conflict_retry(
+        self,
+        tx_items: list[dict[str, Any]],
+        *,
+        conflict_message: str,
+        idempotency_key: str | None = None,
+        resource_id: str | None = None,
+        max_retries: int | None = None,
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Run transact_write_items, retrying TransactionConflict up to max_retries with 10-50ms jitter.
+
+        Returns ("committed", None) on commit or ("replay", cached_result) on idempotent replay.
+        Raises ConflictError on ConditionalCheckFailed or exhausted TransactionConflict retries.
+        """
+        retries = self.TX_CONFLICT_MAX_RETRIES if max_retries is None else max_retries
+        for attempt in range(retries + 1):
+            try:
+                self._client.transact_write_items(TransactItems=tx_items)
+                return ("committed", None)
+            except self._client_error as exc:
+                error_code = (exc.response.get("Error") or {}).get("Code")
+                if error_code != "TransactionCanceledException":
+                    raise
+
+                if idempotency_key and resource_id:
+                    replay = self._get_idempotency(idempotency_key, resource_id)
+                    if replay is not None:
+                        return ("replay", replay)
+
+                codes = self._cancellation_codes(exc)
+                has_conditional = "ConditionalCheckFailed" in codes
+                has_tx_conflict = "TransactionConflict" in codes
+
+                if has_tx_conflict and not has_conditional:
+                    if attempt < retries:
+                        self._sleep(random.uniform(self.TX_CONFLICT_BACKOFF_MIN_S, self.TX_CONFLICT_BACKOFF_MAX_S))
+                        continue
+                    err = ConflictError(
+                        f"{conflict_message} (DynamoDB TransactionConflict persisted after {retries} retries)."
+                    )
+                    setattr(err, "tx_conflict_exhausted", True)
+                    raise err from exc
+
+                raise ConflictError(conflict_message) from exc
+
+        raise ConflictError(conflict_message)
 
     def _get_idempotency(self, idempotency_key: str | None, resource_id: str) -> dict[str, Any] | None:
         if not idempotency_key or self._idempotency is None:
@@ -799,8 +858,8 @@ class DynamoStore:
     def create_bundle(self, bundle: dict[str, Any], ledger_entry: dict[str, Any]) -> dict[str, Any]:
         # Verify point exists so 404 is raised cleanly
         self.get_point(bundle["pointId"])
-        self._client.transact_write_items(
-            TransactItems=[
+        self._run_tx_with_conflict_retry(
+            [
                 {
                     "Put": {
                         "TableName": self._bundles_name,
@@ -826,7 +885,8 @@ class DynamoStore:
                         "Item": self._serialize_item(ledger_entry),
                     }
                 },
-            ]
+            ],
+            conflict_message=f"Could not create bundle {bundle['bundleId']} due to concurrent update.",
         )
         return bundle
 
@@ -1079,24 +1139,28 @@ class DynamoStore:
                 tx_items.append(idem_put)
 
             try:
-                self._client.transact_write_items(TransactItems=tx_items)
+                outcome, replay = self._run_tx_with_conflict_retry(
+                    tx_items,
+                    conflict_message=f"Bundle {bundle_id} was already claimed concurrently.",
+                    idempotency_key=idempotency_key,
+                    resource_id=bundle_id,
+                )
+                if outcome == "replay" and replay is not None:
+                    return replay
                 return normalized_claim
-            except self._client_error as exc:
-                if exc.response["Error"]["Code"] == "TransactionCanceledException":
-                    replay = self._get_idempotency(idempotency_key, bundle_id)
-                    if replay is not None:
-                        return replay
-                    if attempt == 0:
-                        latest = self.get_bundle(bundle_id)
-                        latest_exp = latest.get("leaseExpiresAt")
-                        still_claimable = latest["status"] == BundleStatus.AVAILABLE or (
-                            latest["status"] == BundleStatus.CLAIMED
-                            and latest_exp is not None
-                            and int(latest_exp) < now_epoch
-                        )
-                        if still_claimable:
-                            continue
-                    raise ConflictError(f"Bundle {bundle_id} was already claimed concurrently.") from exc
+            except ConflictError as exc:
+                if getattr(exc, "tx_conflict_exhausted", False):
+                    raise
+                if attempt == 0:
+                    latest = self.get_bundle(bundle_id)
+                    latest_exp = latest.get("leaseExpiresAt")
+                    still_claimable = latest["status"] == BundleStatus.AVAILABLE or (
+                        latest["status"] == BundleStatus.CLAIMED
+                        and latest_exp is not None
+                        and int(latest_exp) < now_epoch
+                    )
+                    if still_claimable:
+                        continue
                 raise
 
         raise ConflictError(f"Bundle {bundle_id} was already claimed concurrently.")
@@ -1217,16 +1281,15 @@ class DynamoStore:
         if idem_put is not None:
             tx_items.append(idem_put)
 
-        try:
-            self._client.transact_write_items(TransactItems=tx_items)
-            return self.get_claim(claim_id)
-        except self._client_error as exc:
-            if exc.response["Error"]["Code"] == "TransactionCanceledException":
-                replay = self._get_idempotency(idempotency_key, claim_id)
-                if replay is not None:
-                    return replay
-                raise ConflictError(f"Cannot pick up claim {claim_id} (state or version changed).") from exc
-            raise
+        outcome, replay = self._run_tx_with_conflict_retry(
+            tx_items,
+            conflict_message=f"Cannot pick up claim {claim_id} (state or version changed).",
+            idempotency_key=idempotency_key,
+            resource_id=claim_id,
+        )
+        if outcome == "replay" and replay is not None:
+            return replay
+        return self.get_claim(claim_id)
 
     def tx_deliver_claim(
         self,
@@ -1380,18 +1443,15 @@ class DynamoStore:
         if idem_put is not None:
             tx_items.append(idem_put)
 
-        try:
-            self._client.transact_write_items(TransactItems=tx_items)
-            return self.get_claim(claim_id)
-        except self._client_error as exc:
-            if exc.response["Error"]["Code"] == "TransactionCanceledException":
-                replay = self._get_idempotency(idempotency_key, claim_id)
-                if replay is not None:
-                    return replay
-                raise ConflictError(
-                    f"Cannot deliver claim {claim_id} (stale version or state changed). Refresh and retry."
-                ) from exc
-            raise
+        outcome, replay = self._run_tx_with_conflict_retry(
+            tx_items,
+            conflict_message=f"Cannot deliver claim {claim_id} (stale version or state changed). Refresh and retry.",
+            idempotency_key=idempotency_key,
+            resource_id=claim_id,
+        )
+        if outcome == "replay" and replay is not None:
+            return replay
+        return self.get_claim(claim_id)
 
     def tx_reroute_claim(
         self,
@@ -1534,18 +1594,15 @@ class DynamoStore:
         if idem_put is not None:
             tx_items.append(idem_put)
 
-        try:
-            self._client.transact_write_items(TransactItems=tx_items)
-            return self.get_claim(claim_id)
-        except self._client_error as exc:
-            if exc.response["Error"]["Code"] == "TransactionCanceledException":
-                replay = self._get_idempotency(idempotency_key, claim_id)
-                if replay is not None:
-                    return replay
-                raise ConflictError(
-                    f"Cannot reroute claim {claim_id} (stale version or state changed). Refresh and retry."
-                ) from exc
-            raise
+        outcome, replay = self._run_tx_with_conflict_retry(
+            tx_items,
+            conflict_message=f"Cannot reroute claim {claim_id} (stale version or state changed). Refresh and retry.",
+            idempotency_key=idempotency_key,
+            resource_id=claim_id,
+        )
+        if outcome == "replay" and replay is not None:
+            return replay
+        return self.get_claim(claim_id)
 
     def tx_return_or_expire_claim(
         self,
@@ -1701,18 +1758,15 @@ class DynamoStore:
         if idem_put is not None:
             tx_items.append(idem_put)
 
-        try:
-            self._client.transact_write_items(TransactItems=tx_items)
-            return self.get_claim(claim_id)
-        except self._client_error as exc:
-            if exc.response["Error"]["Code"] == "TransactionCanceledException":
-                replay = self._get_idempotency(idempotency_key, claim_id)
-                if replay is not None:
-                    return replay
-                raise ConflictError(
-                    f"Claim {claim_id} could not be updated (stale version or already finalized)."
-                ) from exc
-            raise
+        outcome, replay = self._run_tx_with_conflict_retry(
+            tx_items,
+            conflict_message=f"Claim {claim_id} could not be updated (stale version or already finalized).",
+            idempotency_key=idempotency_key,
+            resource_id=claim_id,
+        )
+        if outcome == "replay" and replay is not None:
+            return replay
+        return self.get_claim(claim_id)
 
     def update_shelter_need(
         self,
@@ -1724,8 +1778,8 @@ class DynamoStore:
     ) -> dict[str, Any]:
         # Verify shelter exists up front for 404
         self.get_shelter(shelter_id)
-        self._client.transact_write_items(
-            TransactItems=[
+        self._run_tx_with_conflict_retry(
+            [
                 {
                     "Update": {
                         "TableName": self._shelters_name,
@@ -1750,7 +1804,8 @@ class DynamoStore:
                         "Item": self._serialize_item(ledger_entry),
                     }
                 },
-            ]
+            ],
+            conflict_message=f"Could not update shelter {shelter_id} due to concurrent transaction.",
         )
         return self.get_shelter(shelter_id)
 

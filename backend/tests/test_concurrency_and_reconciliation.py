@@ -806,3 +806,154 @@ def test_local_fastapi_server_http_endpoints() -> None:
     assert ok_deliv.status_code == 200
     assert ok_deliv.json()["claim"]["status"] == ClaimStatus.DELIVERED
 
+
+# ---------------------------------------------------------------------------
+# 8. DynamoStore TransactionConflict retry (10-50ms jitter) & ConditionalCheckFailed
+# ---------------------------------------------------------------------------
+def _make_tx_canceled_error(reasons: list[dict[str, str]]) -> Any:
+    from botocore.exceptions import ClientError
+
+    return ClientError(
+        {
+            "Error": {
+                "Code": "TransactionCanceledException",
+                "Message": "Transaction cancelled",
+            },
+            "CancellationReasons": reasons,
+        },
+        "TransactWriteItems",
+    )
+
+
+def _setup_moto_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "ap-south-1")
+    monkeypatch.setenv("COLLECTION_POINTS_TABLE", "test-points")
+    monkeypatch.setenv("BUNDLES_TABLE", "test-bundles")
+    monkeypatch.setenv("SHELTERS_TABLE", "test-shelters")
+    monkeypatch.setenv("CLAIMS_TABLE", "test-claims")
+    monkeypatch.setenv("LEDGER_TABLE", "test-ledger")
+    monkeypatch.setenv("IDEMPOTENCY_TABLE", "test-idempotency")
+
+
+def test_dynamo_transaction_conflict_retry_then_success(monkeypatch: pytest.MonkeyPatch) -> None:
+    _setup_moto_env(monkeypatch)
+    sleeps: list[float] = []
+
+    with mock_aws():
+        _create_moto_tables()
+        store = DynamoStore(sleep_fn=sleeps.append)
+        store.reset_seed()
+        svc = BlanketRunService(store)
+        totals = _initial_point_totals(svc)
+
+        real_tx = store._client.transact_write_items
+        call_count = 0
+
+        def flaky_tx(**kwargs: Any) -> Any:
+            nonlocal call_count
+            call_count += 1
+            if call_count <= 2:
+                raise _make_tx_canceled_error([{"Code": "None"}, {"Code": "TransactionConflict"}])
+            return real_tx(**kwargs)
+
+        monkeypatch.setattr(store._client, "transact_write_items", flaky_tx)
+
+        claim = svc.claim_bundle("B-101", volunteer_id="vol-retry-ok", shelter_id="SH-HOPE", request_id="txc-ok-1")
+        assert claim["volunteerId"] == "vol-retry-ok"
+        assert call_count == 3  # 1 initial + 2 retries
+        assert len(sleeps) == 2
+        assert all(0.01 <= s <= 0.05 for s in sleeps)
+        _assert_invariants(svc, totals)
+
+        # Idempotent replay returns original claim without calling transact_write_items again
+        replay = svc.claim_bundle("B-101", volunteer_id="vol-retry-ok", shelter_id="SH-HOPE", request_id="txc-ok-1")
+        assert replay["claimId"] == claim["claimId"]
+        assert call_count == 3
+
+        # Even if a concurrent identical requestId raced past pre-check and hit TransactionConflict,
+        # the handler returns the original committed result instead of erroring
+        monkeypatch.setattr(store, "_get_idempotency", lambda k, r: None)
+        orig_get_idem = DynamoStore._get_idempotency
+
+        def tx_conflict_after_commit(**_kwargs: Any) -> Any:
+            monkeypatch.setattr(store, "_get_idempotency", lambda k, r: orig_get_idem(store, k, r))
+            raise _make_tx_canceled_error([{"Code": "TransactionConflict"}])
+
+        monkeypatch.setattr(store._client, "transact_write_items", tx_conflict_after_commit)
+        # Put bundle back as AVAILABLE in-memory check? No, call tx_claim_bundle via _run_tx_with_conflict_retry
+        outcome, cached = store._run_tx_with_conflict_retry(
+            [],
+            conflict_message="conflict",
+            idempotency_key="CLAIM:txc-ok-1",
+            resource_id="B-101",
+        )
+        assert outcome == "replay"
+        assert cached is not None
+        assert cached["claimId"] == claim["claimId"]
+
+
+def test_dynamo_transaction_conflict_exhausted_returns_409_and_conditional_does_not_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _setup_moto_env(monkeypatch)
+    sleeps: list[float] = []
+
+    with mock_aws():
+        _create_moto_tables()
+        store = DynamoStore(sleep_fn=sleeps.append)
+        store.reset_seed()
+        svc = BlanketRunService(store)
+
+        call_count = 0
+
+        def always_tx_conflict(**_kwargs: Any) -> Any:
+            nonlocal call_count
+            call_count += 1
+            raise _make_tx_canceled_error([{"Code": "TransactionConflict"}])
+
+        monkeypatch.setattr(store._client, "transact_write_items", always_tx_conflict)
+
+        resp = api_handler.lambda_handler(
+            {
+                "requestContext": {"http": {"method": "POST", "path": "/bundles/B-101/claim"}},
+                "pathParameters": {"bundleId": "B-101"},
+                "body": json.dumps(
+                    {"volunteerId": "vol-exhaust", "shelterId": "SH-HOPE", "requestId": "txc-fail-1"}
+                ),
+            },
+            None,
+            service=svc,
+        )
+        assert resp["statusCode"] == 409
+        assert "TransactionConflict" in json.loads(resp["body"])["error"]
+        assert call_count == 4  # 1 initial + 3 retries
+        assert len(sleeps) == 3
+        assert all(0.01 <= s <= 0.05 for s in sleeps)
+
+        # ConditionalCheckFailed must NOT sleep-retry; fails immediately on 1st attempt
+        sleeps.clear()
+        cond_calls = 0
+
+        def always_cond_fail(**_kwargs: Any) -> Any:
+            nonlocal cond_calls
+            cond_calls += 1
+            raise _make_tx_canceled_error([{"Code": "ConditionalCheckFailed"}])
+
+        monkeypatch.setattr(store._client, "transact_write_items", always_cond_fail)
+        # Claim B-102 first using real store? Even easier: test deliver/reroute or mock bundle claimed
+        resp2 = api_handler.lambda_handler(
+            {
+                "requestContext": {"http": {"method": "POST", "path": "/bundles/B-102/claim"}},
+                "pathParameters": {"bundleId": "B-102"},
+                "body": json.dumps({"volunteerId": "vol-cond", "shelterId": "SH-HOPE", "requestId": "cond-1"}),
+            },
+            None,
+            service=svc,
+        )
+        assert resp2["statusCode"] == 409
+        assert len(sleeps) == 0
+        assert cond_calls <= 2  # at most 1 state-flip recheck, zero TransactionConflict backoff sleeps
+
+
