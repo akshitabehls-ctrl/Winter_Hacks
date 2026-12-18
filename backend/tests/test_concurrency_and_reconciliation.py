@@ -75,13 +75,23 @@ def test_mid_route_shelter_change_triggers_reroute_and_reconciles() -> None:
     assert new_shelter_id != "SH-HOPE"
 
     # Volunteer accepts reroute
-    rerouted = svc.reroute_claim(claim["claimId"], new_shelter_id=new_shelter_id, volunteer_id="vol-asha")
+    claim_version = res["rerouteAlerts"][0]["claimVersion"]
+    rerouted = svc.reroute_claim(
+        claim["claimId"],
+        new_shelter_id=new_shelter_id,
+        volunteer_id="vol-asha",
+        expected_version=claim_version,
+    )
     assert rerouted["targetShelterId"] == new_shelter_id
     assert svc.store.get_shelter("SH-HOPE")["blanketsCommitted"] == 0
     assert svc.store.get_shelter(new_shelter_id)["blanketsCommitted"] == 16
 
     # Volunteer completes delivery at new shelter
-    delivered = svc.deliver_claim(claim["claimId"], volunteer_id="vol-asha")
+    delivered = svc.deliver_claim(
+        claim["claimId"],
+        volunteer_id="vol-asha",
+        expected_version=rerouted["version"],
+    )
     assert delivered["status"] == ClaimStatus.DELIVERED
     assert svc.store.get_shelter(new_shelter_id)["blanketsCommitted"] == 0
     assert svc.store.get_shelter(new_shelter_id)["blanketsDelivered"] == 16

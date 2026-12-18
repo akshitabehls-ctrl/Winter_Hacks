@@ -25,15 +25,20 @@ class ClaimBody(BaseModel):
     volunteerId: str
     shelterId: str
     expectedVersion: int | None = None
+    leaseSeconds: int = 1200
 
 
 class VolunteerBody(BaseModel):
     volunteerId: str
+    version: int | None = None
+    expectedVersion: int | None = None
 
 
 class RerouteBody(BaseModel):
     volunteerId: str
     newShelterId: str
+    version: int | None = None
+    expectedVersion: int | None = None
 
 
 class ShelterNeedBody(BaseModel):
@@ -112,31 +117,40 @@ def intake_bundle(body: IntakeBody) -> dict[str, Any]:
 
 @app.post("/bundles/{bundle_id}/claim")
 def claim_bundle(bundle_id: str, body: ClaimBody) -> dict[str, Any]:
-    claim = service.claim_bundle(bundle_id, body.volunteerId, body.shelterId, body.expectedVersion)
+    claim = service.claim_bundle(
+        bundle_id,
+        body.volunteerId,
+        body.shelterId,
+        lease_seconds=body.leaseSeconds,
+    )
     return {"claim": claim, "state": service.get_state()}
 
 
 @app.post("/claims/{claim_id}/pickup")
 def pickup_claim(claim_id: str, body: VolunteerBody) -> dict[str, Any]:
-    claim = service.pickup_claim(claim_id, body.volunteerId)
+    ver = body.version if body.version is not None else body.expectedVersion
+    claim = service.pickup_claim(claim_id, body.volunteerId, expected_version=ver)
     return {"claim": claim, "state": service.get_state()}
 
 
 @app.post("/claims/{claim_id}/deliver")
 def deliver_claim(claim_id: str, body: VolunteerBody) -> dict[str, Any]:
-    claim = service.deliver_claim(claim_id, body.volunteerId)
+    ver = body.version if body.version is not None else body.expectedVersion
+    claim = service.deliver_claim(claim_id, body.volunteerId, expected_version=ver)
     return {"claim": claim, "state": service.get_state()}
 
 
 @app.post("/claims/{claim_id}/reroute")
 def reroute_claim(claim_id: str, body: RerouteBody) -> dict[str, Any]:
-    claim = service.reroute_claim(claim_id, body.newShelterId, body.volunteerId)
+    ver = body.version if body.version is not None else body.expectedVersion
+    claim = service.reroute_claim(claim_id, body.newShelterId, body.volunteerId, expected_version=ver)
     return {"claim": claim, "state": service.get_state()}
 
 
 @app.post("/claims/{claim_id}/return")
 def return_claim(claim_id: str, body: VolunteerBody) -> dict[str, Any]:
-    claim = service.return_claim(claim_id, body.volunteerId)
+    ver = body.version if body.version is not None else body.expectedVersion
+    claim = service.return_claim(claim_id, body.volunteerId, expected_version=ver)
     return {"claim": claim, "state": service.get_state()}
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any, Callable
 
 from .models import (
@@ -9,14 +10,14 @@ from .models import (
     BundleStatus,
     ClaimStatus,
     ConflictError,
-    Urgency,
+    LedgerEvent,
     ValidationError,
     haversine_km,
     parse_donation_pile,
     shelter_remaining_need,
     utc_now_iso,
 )
-from .store import Store, default_ttl_epoch, new_id
+from .store import CLEANUP_TTL_SECONDS, Store, new_id
 
 
 class BlanketRunService:
@@ -24,9 +25,14 @@ class BlanketRunService:
         self,
         store: Store,
         broadcaster: Callable[[dict[str, Any]], None] | None = None,
+        clock: Callable[[], int] | None = None,
     ) -> None:
         self.store = store
         self._broadcast = broadcaster or (lambda _msg: None)
+        self._clock = clock or (lambda: int(time.time()))
+
+    def _now_epoch(self) -> int:
+        return int(self._clock())
 
     def _emit_state(self, event_name: str, payload: dict[str, Any] | None = None) -> None:
         self._broadcast(
@@ -38,7 +44,9 @@ class BlanketRunService:
         )
 
     def get_state(self) -> dict[str, Any]:
-        return self.store.snapshot()
+        snap = self.store.snapshot()
+        snap["serverTimeEpoch"] = self._now_epoch()
+        return snap
 
     def create_bundle_from_pile(self, point_id: str, raw_notes: str, label: str | None = None) -> dict[str, Any]:
         parsed = parse_donation_pile(raw_notes)
@@ -53,12 +61,13 @@ class BlanketRunService:
             "version": 1,
             "claimedBy": None,
             "claimId": None,
+            "leaseExpiresAt": None,
             "createdAt": utc_now_iso(),
             "notes": parsed.summary,
         }
         ledger = {
             "entryId": new_id("LED"),
-            "eventType": "PILE_SORTED",
+            "eventType": LedgerEvent.PILE_SORTED,
             "timestamp": utc_now_iso(),
             "actor": "intake-coordinator",
             "summary": f"Sorted pile at {point_id} into {bundle_id} ({parsed.summary}).",
@@ -68,13 +77,28 @@ class BlanketRunService:
         self._emit_state("BUNDLE_CREATED", {"bundle": created})
         return created
 
-    def _suggest_alternatives(self, failed_bundle: dict[str, Any], target_shelter_id: str) -> list[dict[str, Any]]:
+    def _is_bundle_claimable(self, bundle: dict[str, Any], now_epoch: int) -> bool:
+        if bundle["status"] == BundleStatus.AVAILABLE:
+            return True
+        lease_exp = bundle.get("leaseExpiresAt")
+        return (
+            bundle["status"] == BundleStatus.CLAIMED
+            and lease_exp is not None
+            and int(lease_exp) < now_epoch
+        )
+
+    def _suggest_alternatives(
+        self,
+        failed_bundle: dict[str, Any],
+        target_shelter_id: str,
+        now_epoch: int,
+    ) -> list[dict[str, Any]]:
         points = {p["pointId"]: p for p in self.store.snapshot()["collectionPoints"]}
         origin = points.get(failed_bundle["pointId"])
         shelter = self.store.get_shelter(target_shelter_id)
         candidates = []
         for b in self.store.list_bundles():
-            if b["status"] != BundleStatus.AVAILABLE or b["bundleId"] == failed_bundle["bundleId"]:
+            if b["bundleId"] == failed_bundle["bundleId"] or not self._is_bundle_claimable(b, now_epoch):
                 continue
             pt = points.get(b["pointId"])
             dist_from_shelter = haversine_km(pt["lat"], pt["lng"], shelter["lat"], shelter["lng"]) if pt else 99.0
@@ -100,13 +124,20 @@ class BlanketRunService:
         bundle_id: str,
         volunteer_id: str,
         shelter_id: str,
-        expected_version: int | None = None,
+        expected_version: int | None = None,  # Ignored: claims guard on status/lease only
         lease_seconds: int = 1200,
     ) -> dict[str, Any]:
+        del expected_version
         if not volunteer_id.strip():
             raise ValidationError("volunteerId is required")
+        if lease_seconds <= 0:
+            raise ValidationError("leaseSeconds must be positive")
+
+        now_epoch = self._now_epoch()
+        lease_expires_at = now_epoch + int(lease_seconds)
+        cleanup_ttl_epoch = now_epoch + CLEANUP_TTL_SECONDS
+
         bundle = self.store.get_bundle(bundle_id)
-        version_to_check = expected_version if expected_version is not None else int(bundle["version"])
         claim = {
             "claimId": new_id("CLM"),
             "bundleId": bundle_id,
@@ -116,39 +147,69 @@ class BlanketRunService:
             "blankets": int(bundle["blankets"]),
             "jackets": int(bundle["jackets"]),
             "status": ClaimStatus.CLAIMED,
-            "ttlEpoch": default_ttl_epoch(lease_seconds),
+            "version": 1,
+            "leaseExpiresAt": lease_expires_at,
+            "ttlEpoch": None,
             "createdAt": utc_now_iso(),
+            "pendingReroute": None,
             "reroutePrompt": None,
         }
         ledger = {
             "entryId": new_id("LED"),
-            "eventType": "BUNDLE_CLAIMED",
+            "eventType": LedgerEvent.CLAIM,
             "timestamp": utc_now_iso(),
             "actor": volunteer_id,
             "summary": (
-                f"{volunteer_id} locked {bundle_id} ({bundle['blankets']}B/{bundle['jackets']}J) "
-                f"for {shelter_id} [v{version_to_check}->v{version_to_check + 1}]."
+                f"{volunteer_id} claimed {bundle_id} ({bundle['blankets']}B/{bundle['jackets']}J) "
+                f"for {shelter_id} (lease {lease_seconds}s)."
             ),
-            "details": {"bundleId": bundle_id, "claimId": claim["claimId"], "shelterId": shelter_id},
+            "details": {
+                "bundleId": bundle_id,
+                "claimId": claim["claimId"],
+                "shelterId": shelter_id,
+                "leaseExpiresAt": lease_expires_at,
+            },
         }
+
+        def _make_expired_ledger(old_claim: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "entryId": new_id("LED"),
+                "eventType": LedgerEvent.LEASE_EXPIRED,
+                "timestamp": utc_now_iso(),
+                "actor": "lazy-lease-reaper",
+                "summary": (
+                    f"Lazy lease expiry reclaimed {old_claim['claimId']} on {bundle_id} "
+                    f"(held by {old_claim['volunteerId']}) for {volunteer_id}."
+                ),
+                "details": {
+                    "expiredClaimId": old_claim["claimId"],
+                    "bundleId": bundle_id,
+                    "previousVolunteerId": old_claim["volunteerId"],
+                    "previousShelterId": old_claim["targetShelterId"],
+                },
+            }
+
         try:
             created = self.store.tx_claim_bundle(
                 bundle_id=bundle_id,
-                expected_version=version_to_check,
                 volunteer_id=volunteer_id,
                 shelter_id=shelter_id,
                 claim=claim,
                 ledger_entry=ledger,
+                now_epoch=now_epoch,
+                lease_expires_at=lease_expires_at,
+                cleanup_ttl_epoch=cleanup_ttl_epoch,
+                expired_ledger_factory=_make_expired_ledger,
             )
-            self._emit_state("BUNDLE_CLAIMED", {"claim": created})
+            self._emit_state(LedgerEvent.CLAIM, {"claim": created})
             return created
         except ConflictError as exc:
             latest = self.store.get_bundle(bundle_id)
-            alts = self._suggest_alternatives(latest, shelter_id)
+            alts = self._suggest_alternatives(latest, shelter_id, now_epoch)
             self.store.append_ledger(
                 {
                     "entryId": new_id("LED"),
-                    "eventType": "CONFLICT_BLOCKED",
+                    "eventType": LedgerEvent.CONFLICT_BLOCKED,
                     "timestamp": utc_now_iso(),
                     "actor": volunteer_id,
                     "summary": (
@@ -158,76 +219,143 @@ class BlanketRunService:
                     "details": {"bundleId": bundle_id, "alternativesCount": len(alts)},
                 }
             )
-            self._emit_state("CONFLICT_BLOCKED", {"bundleId": bundle_id, "volunteerId": volunteer_id})
+            self._emit_state(LedgerEvent.CONFLICT_BLOCKED, {"bundleId": bundle_id, "volunteerId": volunteer_id})
             raise ConflictError(exc.message, alternatives=alts) from exc
 
-    def pickup_claim(self, claim_id: str, volunteer_id: str) -> dict[str, Any]:
+    def pickup_claim(
+        self,
+        claim_id: str,
+        volunteer_id: str,
+        expected_version: int | None = None,
+    ) -> dict[str, Any]:
+        now_epoch = self._now_epoch()
         ledger = {
             "entryId": new_id("LED"),
-            "eventType": "PICKUP_CONFIRMED",
+            "eventType": LedgerEvent.PICKUP_CONFIRMED,
             "timestamp": utc_now_iso(),
             "actor": volunteer_id,
             "summary": f"{volunteer_id} confirmed pickup for {claim_id} (now IN_TRANSIT).",
             "details": {"claimId": claim_id},
         }
-        claim = self.store.tx_pickup_claim(claim_id, volunteer_id, ledger)
-        self._emit_state("PICKUP_CONFIRMED", {"claim": claim})
+        claim = self.store.tx_pickup_claim(
+            claim_id=claim_id,
+            volunteer_id=volunteer_id,
+            ledger_entry=ledger,
+            now_epoch=now_epoch,
+            expected_version=expected_version,
+        )
+        self._emit_state(LedgerEvent.PICKUP_CONFIRMED, {"claim": claim})
         return claim
 
-    def deliver_claim(self, claim_id: str, volunteer_id: str) -> dict[str, Any]:
+    def deliver_claim(
+        self,
+        claim_id: str,
+        volunteer_id: str,
+        expected_version: int | None = None,
+    ) -> dict[str, Any]:
+        if expected_version is None:
+            raise ValidationError("version (expectedVersion) is required when marking a claim DELIVERED.")
+        now_epoch = self._now_epoch()
+        cleanup_ttl_epoch = now_epoch + CLEANUP_TTL_SECONDS
         ledger = {
             "entryId": new_id("LED"),
-            "eventType": "DELIVERED",
+            "eventType": LedgerEvent.DELIVERED,
             "timestamp": utc_now_iso(),
             "actor": volunteer_id,
             "summary": f"{volunteer_id} delivered {claim_id} — stock & shelter fulfillment updated.",
             "details": {"claimId": claim_id},
         }
-        claim = self.store.tx_deliver_claim(claim_id, volunteer_id, ledger)
-        self._emit_state("DELIVERED", {"claim": claim})
+        claim = self.store.tx_deliver_claim(
+            claim_id=claim_id,
+            volunteer_id=volunteer_id,
+            expected_version=int(expected_version),
+            ledger_entry=ledger,
+            now_epoch=now_epoch,
+            cleanup_ttl_epoch=cleanup_ttl_epoch,
+        )
+        self._emit_state(LedgerEvent.DELIVERED, {"claim": claim})
         return claim
 
-    def reroute_claim(self, claim_id: str, new_shelter_id: str, volunteer_id: str) -> dict[str, Any]:
+    def reroute_claim(
+        self,
+        claim_id: str,
+        new_shelter_id: str,
+        volunteer_id: str,
+        expected_version: int | None = None,
+    ) -> dict[str, Any]:
+        if expected_version is None:
+            raise ValidationError("version (expectedVersion) is required when rerouting a claim.")
+        now_epoch = self._now_epoch()
         ledger = {
             "entryId": new_id("LED"),
-            "eventType": "MIDROUTE_REROUTE",
+            "eventType": LedgerEvent.MIDROUTE_REROUTE,
             "timestamp": utc_now_iso(),
             "actor": volunteer_id,
             "summary": f"{volunteer_id} accepted mid-route reroute of {claim_id} to {new_shelter_id}.",
             "details": {"claimId": claim_id, "newShelterId": new_shelter_id},
         }
-        claim = self.store.tx_reroute_claim(claim_id, new_shelter_id, volunteer_id, ledger)
-        self._emit_state("MIDROUTE_REROUTE", {"claim": claim})
+        claim = self.store.tx_reroute_claim(
+            claim_id=claim_id,
+            new_shelter_id=new_shelter_id,
+            volunteer_id=volunteer_id,
+            expected_version=int(expected_version),
+            ledger_entry=ledger,
+            now_epoch=now_epoch,
+        )
+        self._emit_state(LedgerEvent.MIDROUTE_REROUTE, {"claim": claim})
         return claim
 
-    def return_claim(self, claim_id: str, volunteer_id: str) -> dict[str, Any]:
+    def return_claim(
+        self,
+        claim_id: str,
+        volunteer_id: str,
+        expected_version: int | None = None,
+    ) -> dict[str, Any]:
+        if expected_version is None:
+            raise ValidationError("version (expectedVersion) is required when returning a claim to hub.")
         claim = self.store.get_claim(claim_id)
         if claim["volunteerId"] != volunteer_id:
             raise ConflictError(f"Claim {claim_id} belongs to {claim['volunteerId']}.")
+        now_epoch = self._now_epoch()
+        cleanup_ttl_epoch = now_epoch + CLEANUP_TTL_SECONDS
         ledger = {
             "entryId": new_id("LED"),
-            "eventType": "SURPLUS_RETURNED",
+            "eventType": LedgerEvent.RETURN_TO_HUB,
             "timestamp": utc_now_iso(),
             "actor": volunteer_id,
             "summary": f"{volunteer_id} returned {claim_id} ({claim['bundleId']}) to collection hub.",
             "details": {"claimId": claim_id, "bundleId": claim["bundleId"]},
         }
-        returned = self.store.tx_return_or_expire_claim(claim_id, ClaimStatus.RETURNED, ledger)
-        self._emit_state("SURPLUS_RETURNED", {"claim": returned})
+        returned = self.store.tx_return_or_expire_claim(
+            claim_id=claim_id,
+            next_claim_status=ClaimStatus.RETURNED,
+            ledger_entry=ledger,
+            cleanup_ttl_epoch=cleanup_ttl_epoch,
+            volunteer_id=volunteer_id,
+            expected_version=int(expected_version),
+        )
+        self._emit_state(LedgerEvent.RETURN_TO_HUB, {"claim": returned})
         return returned
 
     def expire_claim_lease(self, claim_id: str) -> dict[str, Any]:
         claim = self.store.get_claim(claim_id)
+        now_epoch = self._now_epoch()
+        cleanup_ttl_epoch = now_epoch + CLEANUP_TTL_SECONDS
         ledger = {
             "entryId": new_id("LED"),
-            "eventType": "LEASE_EXPIRED",
+            "eventType": LedgerEvent.LEASE_EXPIRED,
             "timestamp": utc_now_iso(),
-            "actor": "ttl-reconciler",
+            "actor": "lease-reaper",
             "summary": f"Pickup lease expired for {claim_id}; released {claim['bundleId']} back to AVAILABLE.",
             "details": {"claimId": claim_id, "bundleId": claim["bundleId"]},
         }
-        expired = self.store.tx_return_or_expire_claim(claim_id, ClaimStatus.EXPIRED, ledger)
-        self._emit_state("LEASE_EXPIRED", {"claim": expired})
+        expired = self.store.tx_return_or_expire_claim(
+            claim_id=claim_id,
+            next_claim_status=ClaimStatus.EXPIRED,
+            ledger_entry=ledger,
+            cleanup_ttl_epoch=cleanup_ttl_epoch,
+        )
+        self._emit_state(LedgerEvent.LEASE_EXPIRED, {"claim": expired})
         return expired
 
     def update_shelter_need(
@@ -244,7 +372,7 @@ class BlanketRunService:
 
         ledger = {
             "entryId": new_id("LED"),
-            "eventType": "SHELTER_NEED_UPDATED",
+            "eventType": LedgerEvent.SHELTER_NEED_UPDATED,
             "timestamp": utc_now_iso(),
             "actor": shelter_id,
             "summary": f"{shelter_id} updated need to {blankets_needed}B / {jackets_needed}J (urgency={urgency}).",
@@ -252,7 +380,7 @@ class BlanketRunService:
         }
         updated = self.store.update_shelter_need(shelter_id, blankets_needed, jackets_needed, urgency, ledger)
         reroute_alerts = self.reconcile_shelter_change(shelter_id)
-        self._emit_state("SHELTER_NEED_UPDATED", {"shelter": updated, "rerouteAlerts": reroute_alerts})
+        self._emit_state(LedgerEvent.SHELTER_NEED_UPDATED, {"shelter": updated, "rerouteAlerts": reroute_alerts})
         return {"shelter": updated, "rerouteAlerts": reroute_alerts}
 
     def reconcile_shelter_change(self, shelter_id: str) -> list[dict[str, Any]]:
@@ -271,7 +399,6 @@ class BlanketRunService:
             for c in self.store.list_claims()
             if c["targetShelterId"] == shelter_id and c["status"] in (ClaimStatus.CLAIMED, ClaimStatus.IN_TRANSIT)
         ]
-        # Prefer prompting IN_TRANSIT or most recently created claims whose cargo exceeds remaining need
         active_claims.sort(key=lambda c: c.get("createdAt", ""), reverse=True)
 
         shelters = self.store.list_shelters()
@@ -294,8 +421,16 @@ class BlanketRunService:
                 "suggestedShelter": best,
                 "createdAt": utc_now_iso(),
             }
-            self.store.save_claim_prompt(claim["claimId"], prompt)
-            alerts.append({"claimId": claim["claimId"], "volunteerId": claim["volunteerId"], "prompt": prompt})
+            updated_claim = self.store.save_claim_prompt(claim["claimId"], prompt)
+            if updated_claim:
+                alerts.append(
+                    {
+                        "claimId": claim["claimId"],
+                        "claimVersion": updated_claim["version"],
+                        "volunteerId": claim["volunteerId"],
+                        "prompt": prompt,
+                    }
+                )
             rem_excess_b -= int(claim["blankets"])
             rem_excess_j -= int(claim["jackets"])
 
@@ -303,9 +438,9 @@ class BlanketRunService:
             self.store.append_ledger(
                 {
                     "entryId": new_id("LED"),
-                    "eventType": "REROUTE_ALERT_SENT",
+                    "eventType": LedgerEvent.REROUTE_ALERT_SENT,
                     "timestamp": utc_now_iso(),
-                    "actor": "stream-reconciler",
+                    "actor": "reconciler",
                     "summary": f"Dispatched {len(alerts)} mid-route reroute alert(s) after {shelter_id} need changed.",
                     "details": {"shelterId": shelter_id, "alertCount": len(alerts)},
                 }
@@ -348,4 +483,4 @@ class BlanketRunService:
     def reset_demo(self) -> dict[str, Any]:
         self.store.reset_seed()
         self._emit_state("DEMO_RESET", {})
-        return self.store.snapshot()
+        return self.get_state()
