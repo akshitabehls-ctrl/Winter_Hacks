@@ -2,7 +2,7 @@ AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
 Description: >
   Blanket Run (WinterHacks 2026) — Concurrency-safe winter donation logistics
-  using DynamoDB TransactWriteItems, DynamoDB Streams, API Gateway HTTP + WebSocket,
+  using DynamoDB TransactWriteItems, DynamoDB Streams, API Gateway HTTP API,
   and AWS Lambda.
 
 Globals:
@@ -20,8 +20,6 @@ Globals:
         CLAIMS_TABLE: !Ref ClaimsTable
         LEDGER_TABLE: !Ref StockLedgerTable
         IDEMPOTENCY_TABLE: !Ref IdempotencyTable
-        CONNECTIONS_TABLE: !Ref WsConnectionsTable
-        WS_ENDPOINT: !Sub "https://${WebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/${WebSocketStage}"
 
 Parameters:
   StageName:
@@ -77,11 +75,11 @@ Resources:
       KeySchema:
         - AttributeName: claimId
           KeyType: HASH
+      # TTL is cleanup-only for old terminal claim records (7-day retention).
+      # Active lease expiry is enforced lazily via leaseExpiresAt < :now.
       TimeToLiveSpecification:
         AttributeName: ttlEpoch
         Enabled: true
-      StreamSpecification:
-        StreamViewType: NEW_AND_OLD_IMAGES
 
   StockLedgerTable:
     Type: AWS::DynamoDB::Table
@@ -108,22 +106,8 @@ Resources:
         AttributeName: ttlEpoch
         Enabled: true
 
-  WsConnectionsTable:
-    Type: AWS::DynamoDB::Table
-    Properties:
-      BillingMode: PAY_PER_REQUEST
-      AttributeDefinitions:
-        - AttributeName: connectionId
-          AttributeType: S
-      KeySchema:
-        - AttributeName: connectionId
-          KeyType: HASH
-      TimeToLiveSpecification:
-        AttributeName: ttlEpoch
-        Enabled: true
-
   # ---------------------------------------------------------------------------
-  # HTTP API (REST Endpoints)
+  # HTTP API (REST Endpoints + 3s Polling)
   # ---------------------------------------------------------------------------
   HttpApi:
     Type: AWS::Serverless::HttpApi
@@ -159,14 +143,6 @@ Resources:
             TableName: !Ref StockLedgerTable
         - DynamoDBCrudPolicy:
             TableName: !Ref IdempotencyTable
-        - DynamoDBReadPolicy:
-            TableName: !Ref WsConnectionsTable
-        - Statement:
-            Effect: Allow
-            Action:
-              - execute-api:ManageConnections
-            Resource:
-              - !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${WebSocketApi}/*"
       Events:
         GetState:
           Type: HttpApi
@@ -210,6 +186,12 @@ Resources:
             ApiId: !Ref HttpApi
             Path: /claims/{claimId}/return
             Method: POST
+        ExpireClaim:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /claims/{claimId}/expire
+            Method: POST
         UpdateShelterNeed:
           Type: HttpApi
           Properties:
@@ -224,7 +206,7 @@ Resources:
             Method: POST
 
   # ---------------------------------------------------------------------------
-  # DynamoDB Stream Reconciliation & TTL Lease Expiry Worker
+  # DynamoDB Stream Reconciliation Worker (Shelter Need / Urgency Changes)
   # ---------------------------------------------------------------------------
   ReconcileStreamFunction:
     Type: AWS::Serverless::Function
@@ -244,14 +226,6 @@ Resources:
             TableName: !Ref StockLedgerTable
         - DynamoDBCrudPolicy:
             TableName: !Ref IdempotencyTable
-        - DynamoDBReadPolicy:
-            TableName: !Ref WsConnectionsTable
-        - Statement:
-            Effect: Allow
-            Action:
-              - execute-api:ManageConnections
-            Resource:
-              - !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${WebSocketApi}/*"
       Events:
         ShelterNeedStream:
           Type: DynamoDB
@@ -259,102 +233,8 @@ Resources:
             Stream: !GetAtt SheltersTable.StreamArn
             StartingPosition: LATEST
             BatchSize: 10
-        ClaimsTTLStream:
-          Type: DynamoDB
-          Properties:
-            Stream: !GetAtt ClaimsTable.StreamArn
-            StartingPosition: LATEST
-            BatchSize: 10
-
-  # ---------------------------------------------------------------------------
-  # WebSocket API (Real-time Reroute Alerts & Live Stock Updates)
-  # ---------------------------------------------------------------------------
-  WebSocketApi:
-    Type: AWS::ApiGatewayV2::Api
-    Properties:
-      Name: BlanketRunWebSocketApi
-      ProtocolType: WEBSOCKET
-      RouteSelectionExpression: "$request.body.action"
-
-  WsConnectFunction:
-    Type: AWS::Serverless::Function
-    Properties:
-      CodeUri: backend/
-      Handler: handlers.ws.connect_handler
-      Policies:
-        - DynamoDBCrudPolicy:
-            TableName: !Ref WsConnectionsTable
-
-  WsDisconnectFunction:
-    Type: AWS::Serverless::Function
-    Properties:
-      CodeUri: backend/
-      Handler: handlers.ws.disconnect_handler
-      Policies:
-        - DynamoDBCrudPolicy:
-            TableName: !Ref WsConnectionsTable
-
-  WsConnectPermission:
-    Type: AWS::Lambda::Permission
-    Properties:
-      Action: lambda:InvokeFunction
-      FunctionName: !Ref WsConnectFunction
-      Principal: apigateway.amazonaws.com
-
-  WsDisconnectPermission:
-    Type: AWS::Lambda::Permission
-    Properties:
-      Action: lambda:InvokeFunction
-      FunctionName: !Ref WsDisconnectFunction
-      Principal: apigateway.amazonaws.com
-
-  WsConnectIntegration:
-    Type: AWS::ApiGatewayV2::Integration
-    Properties:
-      ApiId: !Ref WebSocketApi
-      IntegrationType: AWS_PROXY
-      IntegrationUri: !Sub "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${WsConnectFunction.Arn}/invocations"
-
-  WsDisconnectIntegration:
-    Type: AWS::ApiGatewayV2::Integration
-    Properties:
-      ApiId: !Ref WebSocketApi
-      IntegrationType: AWS_PROXY
-      IntegrationUri: !Sub "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${WsDisconnectFunction.Arn}/invocations"
-
-  WsConnectRoute:
-    Type: AWS::ApiGatewayV2::Route
-    Properties:
-      ApiId: !Ref WebSocketApi
-      RouteKey: $connect
-      Target: !Sub "integrations/${WsConnectIntegration}"
-
-  WsDisconnectRoute:
-    Type: AWS::ApiGatewayV2::Route
-    Properties:
-      ApiId: !Ref WebSocketApi
-      RouteKey: $disconnect
-      Target: !Sub "integrations/${WsDisconnectIntegration}"
-
-  WebSocketDeployment:
-    Type: AWS::ApiGatewayV2::Deployment
-    DependsOn:
-      - WsConnectRoute
-      - WsDisconnectRoute
-    Properties:
-      ApiId: !Ref WebSocketApi
-
-  WebSocketStage:
-    Type: AWS::ApiGatewayV2::Stage
-    Properties:
-      ApiId: !Ref WebSocketApi
-      DeploymentId: !Ref WebSocketDeployment
-      StageName: !Ref StageName
 
 Outputs:
   HttpApiUrl:
     Description: Base URL for the Blanket Run HTTP API
     Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com/${StageName}"
-  WebSocketUrl:
-    Description: WebSocket URL for live volunteer reroutes and stock broadcasts
-    Value: !Sub "wss://${WebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/${StageName}"

@@ -12,6 +12,10 @@ export interface CollectionPoint {
   availableJackets: number;
   reservedBlankets: number;
   reservedJackets: number;
+  inTransitBlankets: number;
+  inTransitJackets: number;
+  deliveredBlankets: number;
+  deliveredJackets: number;
 }
 
 export interface Bundle {
@@ -24,6 +28,7 @@ export interface Bundle {
   version: number;
   claimedBy: string | null;
   claimId: string | null;
+  leaseExpiresAt?: number | null;
   createdAt: string;
   notes: string;
 }
@@ -56,6 +61,7 @@ export interface SuggestedShelter {
 }
 
 export interface ReroutePrompt {
+  type?: 'SHELTER_NEED_CHANGED' | 'URGENT_SHELTER_SPIKE' | 'CLAIM_SURPLUS' | string;
   reason: string;
   excessBlankets: number;
   excessJackets: number;
@@ -73,9 +79,17 @@ export interface Claim {
   blankets: number;
   jackets: number;
   status: ClaimStatus;
+  version: number;
+  requestId?: string | null;
+  lastRequestId?: string | null;
+  leaseExpiresAt?: number | null;
   ttlEpoch?: number | null;
+  hasSurplus?: boolean;
+  surplusBlankets?: number;
+  surplusJackets?: number;
   createdAt: string;
-  reroutePrompt: ReroutePrompt | null;
+  pendingReroute?: ReroutePrompt | null;
+  reroutePrompt?: ReroutePrompt | null;
 }
 
 export interface LedgerEntry {
@@ -92,6 +106,7 @@ export interface AppState {
   shelters: Shelter[];
   claims: Claim[];
   ledger: LedgerEntry[];
+  serverTimeEpoch?: number;
 }
 
 export interface BundleAlternative {

@@ -1,11 +1,10 @@
-"""Local FastAPI + WebSocket dev server running the identical BlanketRunService."""
+"""Local FastAPI dev server running the identical BlanketRunService over HTTP."""
 
 from __future__ import annotations
 
-import asyncio
 from typing import Any
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -50,30 +49,8 @@ class ShelterNeedBody(BaseModel):
     urgency: str
 
 
-class WsHub:
-    def __init__(self) -> None:
-        self.clients: set[WebSocket] = set()
-        self.loop: asyncio.AbstractEventLoop | None = None
-
-    def broadcast_sync(self, message: dict[str, Any]) -> None:
-        if not self.loop or not self.clients:
-            return
-        asyncio.run_coroutine_threadsafe(self._broadcast(message), self.loop)
-
-    async def _broadcast(self, message: dict[str, Any]) -> None:
-        dead = []
-        for ws in list(self.clients):
-            try:
-                await ws.send_json(message)
-            except Exception:
-                dead.append(ws)
-        for ws in dead:
-            self.clients.discard(ws)
-
-
-hub = WsHub()
 store = MemoryStore()
-service = BlanketRunService(store=store, broadcaster=hub.broadcast_sync)
+service = BlanketRunService(store=store)
 
 app = FastAPI(title="Blanket Run Local SAM Adapter")
 app.add_middleware(
@@ -82,11 +59,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-
-@app.on_event("startup")
-async def _capture_loop() -> None:
-    hub.loop = asyncio.get_running_loop()
 
 
 @app.exception_handler(ConflictError)
@@ -194,14 +166,3 @@ def update_shelter(shelter_id: str, body: ShelterNeedBody) -> dict[str, Any]:
 @app.post("/demo/reset")
 def reset_demo() -> dict[str, Any]:
     return {"state": service.reset_demo()}
-
-
-@app.websocket("/ws")
-async def websocket_endpoint(websocket: WebSocket) -> None:
-    await websocket.accept()
-    hub.clients.add(websocket)
-    try:
-        while True:
-            await websocket.receive_text()
-    except WebSocketDisconnect:
-        hub.clients.discard(websocket)

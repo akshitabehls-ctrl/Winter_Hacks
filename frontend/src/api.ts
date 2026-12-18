@@ -1,7 +1,13 @@
-import type { AppState, BundleAlternative, Urgency } from './types';
+import type { AppState, BundleAlternative, Claim, Urgency } from './types';
 
 export const API_BASE = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000';
-export const WS_BASE = import.meta.env.VITE_WS_URL || API_BASE.replace(/^http/, 'ws') + '/ws';
+
+export function newRequestId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `req-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+}
 
 export class ApiConflictError extends Error {
   alternatives: BundleAlternative[];
@@ -36,33 +42,59 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ pointId, rawNotes, label }),
     }),
-  claimBundle: (bundleId: string, volunteerId: string, shelterId: string, expectedVersion: number) =>
-    request<{ state: AppState }>(`/bundles/${bundleId}/claim`, {
+  claimBundle: (
+    bundleId: string,
+    volunteerId: string,
+    shelterId: string,
+    requestId: string = newRequestId()
+  ) =>
+    request<{ claim: Claim; state: AppState }>(`/bundles/${bundleId}/claim`, {
       method: 'POST',
-      body: JSON.stringify({ volunteerId, shelterId, expectedVersion }),
+      body: JSON.stringify({ volunteerId, shelterId, requestId }),
     }),
-  pickupClaim: (claimId: string, volunteerId: string) =>
-    request<{ state: AppState }>(`/claims/${claimId}/pickup`, {
+  pickupClaim: (
+    claimId: string,
+    volunteerId: string,
+    version?: number,
+    requestId: string = newRequestId()
+  ) =>
+    request<{ claim: Claim; state: AppState }>(`/claims/${claimId}/pickup`, {
       method: 'POST',
-      body: JSON.stringify({ volunteerId }),
+      body: JSON.stringify({ volunteerId, version, requestId }),
     }),
-  deliverClaim: (claimId: string, volunteerId: string) =>
-    request<{ state: AppState }>(`/claims/${claimId}/deliver`, {
+  deliverClaim: (
+    claimId: string,
+    volunteerId: string,
+    version: number,
+    requestId: string = newRequestId()
+  ) =>
+    request<{ claim: Claim; state: AppState }>(`/claims/${claimId}/deliver`, {
       method: 'POST',
-      body: JSON.stringify({ volunteerId }),
+      body: JSON.stringify({ volunteerId, version, requestId }),
     }),
-  rerouteClaim: (claimId: string, newShelterId: string, volunteerId: string) =>
-    request<{ state: AppState }>(`/claims/${claimId}/reroute`, {
+  rerouteClaim: (
+    claimId: string,
+    newShelterId: string,
+    volunteerId: string,
+    version: number,
+    requestId: string = newRequestId()
+  ) =>
+    request<{ claim: Claim; state: AppState }>(`/claims/${claimId}/reroute`, {
       method: 'POST',
-      body: JSON.stringify({ newShelterId, volunteerId }),
+      body: JSON.stringify({ newShelterId, volunteerId, version, requestId }),
     }),
-  returnClaim: (claimId: string, volunteerId: string) =>
-    request<{ state: AppState }>(`/claims/${claimId}/return`, {
+  returnClaim: (
+    claimId: string,
+    volunteerId: string,
+    version: number,
+    requestId: string = newRequestId()
+  ) =>
+    request<{ claim: Claim; state: AppState }>(`/claims/${claimId}/return`, {
       method: 'POST',
-      body: JSON.stringify({ volunteerId }),
+      body: JSON.stringify({ volunteerId, version, requestId }),
     }),
   expireClaim: (claimId: string) =>
-    request<{ state: AppState }>(`/claims/${claimId}/expire`, { method: 'POST' }),
+    request<{ claim: Claim; state: AppState }>(`/claims/${claimId}/expire`, { method: 'POST' }),
   updateShelterNeed: (shelterId: string, blanketsNeeded: number, jacketsNeeded: number, urgency: Urgency) =>
     request<{ state: AppState }>(`/shelters/${shelterId}/needs`, {
       method: 'PATCH',

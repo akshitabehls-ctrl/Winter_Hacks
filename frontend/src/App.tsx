@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRightLeft,
@@ -14,10 +14,11 @@ import {
   Warehouse,
   Zap,
 } from 'lucide-react';
-import { ApiConflictError, WS_BASE, api } from './api';
-import type { AppState, Bundle, BundleAlternative, Shelter, Urgency } from './types';
+import { ApiConflictError, api, newRequestId } from './api';
+import type { AppState, Bundle, BundleAlternative, Claim, Shelter, Urgency } from './types';
 
 const VOLUNTEERS = ['Maya (Van-01)', 'Kabir (Bike-04)', 'Asha (SUV-02)'];
+const POLL_INTERVAL_MS = 3000;
 
 interface RaceOutcome {
   volunteer: string;
@@ -26,9 +27,14 @@ interface RaceOutcome {
   alternatives: BundleAlternative[];
 }
 
+function getPendingReroute(claim: Claim) {
+  return claim.pendingReroute ?? claim.reroutePrompt ?? null;
+}
+
 export default function App() {
   const [state, setState] = useState<AppState | null>(null);
-  const [wsConnected, setWsConnected] = useState(false);
+  const [pollOnline, setPollOnline] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string>('');
   const [activeVolunteer, setActiveVolunteer] = useState(VOLUNTEERS[0]);
   const [targetShelters, setTargetShelters] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
@@ -49,37 +55,67 @@ export default function App() {
   const [editJackets, setEditJackets] = useState(0);
   const [editUrgency, setEditUrgency] = useState<Urgency>('HIGH');
 
-  useEffect(() => {
-    api.getState().then(setState).catch((e) => setToast({ kind: 'err', text: e.message }));
+  const pollInFlight = useRef(false);
 
-    const ws = new WebSocket(WS_BASE);
-    ws.onopen = () => setWsConnected(true);
-    ws.onclose = () => setWsConnected(false);
-    ws.onmessage = (evt) => {
+  // Primary real-time sync: refetch stock, needs, claims, and ledger every 3 seconds
+  useEffect(() => {
+    let active = true;
+
+    const fetchState = async (showError = false) => {
+      if (pollInFlight.current) return;
+      pollInFlight.current = true;
       try {
-        const msg = JSON.parse(evt.data);
-        if (msg.state) setState(msg.state);
-      } catch {
-        // ignore malformed frames
+        const next = await api.getState();
+        if (!active) return;
+        setState(next);
+        setPollOnline(true);
+        setLastSyncedAt(new Date().toLocaleTimeString());
+      } catch (e) {
+        if (!active) return;
+        setPollOnline(false);
+        if (showError && e instanceof Error) {
+          setToast({ kind: 'err', text: e.message });
+        }
+      } finally {
+        pollInFlight.current = false;
       }
     };
-    return () => ws.close();
+
+    fetchState(true);
+    const timer = window.setInterval(() => {
+      fetchState(false);
+    }, POLL_INTERVAL_MS);
+
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
   }, []);
 
+  const nowEpoch = state?.serverTimeEpoch ?? Math.floor(Date.now() / 1000);
+
+  const isBundleReclaimable = (b: Bundle) =>
+    b.status === 'AVAILABLE' ||
+    (b.status === 'CLAIMED' && b.leaseExpiresAt != null && b.leaseExpiresAt < nowEpoch);
+
   const totals = useMemo(() => {
-    if (!state) return { availB: 0, availJ: 0, resB: 0, resJ: 0, delB: 0, delJ: 0 };
+    if (!state) {
+      return { availB: 0, availJ: 0, resB: 0, resJ: 0, transitB: 0, transitJ: 0, delB: 0, delJ: 0 };
+    }
     const availB = state.collectionPoints.reduce((s, p) => s + p.availableBlankets, 0);
     const availJ = state.collectionPoints.reduce((s, p) => s + p.availableJackets, 0);
     const resB = state.collectionPoints.reduce((s, p) => s + p.reservedBlankets, 0);
     const resJ = state.collectionPoints.reduce((s, p) => s + p.reservedJackets, 0);
-    const delB = state.shelters.reduce((s, sh) => s + sh.blanketsDelivered, 0);
-    const delJ = state.shelters.reduce((s, sh) => s + sh.jacketsDelivered, 0);
-    return { availB, availJ, resB, resJ, delB, delJ };
+    const transitB = state.collectionPoints.reduce((s, p) => s + (p.inTransitBlankets || 0), 0);
+    const transitJ = state.collectionPoints.reduce((s, p) => s + (p.inTransitJackets || 0), 0);
+    const delB = state.collectionPoints.reduce((s, p) => s + (p.deliveredBlankets || 0), 0);
+    const delJ = state.collectionPoints.reduce((s, p) => s + (p.deliveredJackets || 0), 0);
+    return { availB, availJ, resB, resJ, transitB, transitJ, delB, delJ };
   }, [state]);
 
-  const availableBundles = useMemo(
-    () => (state?.bundles || []).filter((b) => b.status === 'AVAILABLE'),
-    [state]
+  const claimableBundles = useMemo(
+    () => (state?.bundles || []).filter((b) => isBundleReclaimable(b)),
+    [state, nowEpoch]
   );
 
   const shelterMap = useMemo(() => {
@@ -88,11 +124,22 @@ export default function App() {
     return map;
   }, [state]);
 
+  const activeVolunteerPendingReroutes = useMemo(() => {
+    return (state?.claims || []).filter(
+      (c) =>
+        c.volunteerId === activeVolunteer &&
+        (c.status === 'CLAIMED' || c.status === 'IN_TRANSIT') &&
+        getPendingReroute(c) !== null
+    );
+  }, [state, activeVolunteer]);
+
   const runAction = async (fn: () => Promise<{ state: AppState }>, okMsg?: string) => {
     setBusy(true);
     try {
       const res = await fn();
       setState(res.state);
+      setPollOnline(true);
+      setLastSyncedAt(new Date().toLocaleTimeString());
       if (okMsg) setToast({ kind: 'ok', text: okMsg });
     } catch (err) {
       if (err instanceof ApiConflictError) {
@@ -109,8 +156,9 @@ export default function App() {
   const handleClaim = async (bundle: Bundle, volunteerOverride?: string) => {
     const shelterId = targetShelters[bundle.bundleId] || state?.shelters[0]?.shelterId || 'SH-HOPE';
     const volunteer = volunteerOverride || activeVolunteer;
+    const reqId = newRequestId();
     await runAction(
-      () => api.claimBundle(bundle.bundleId, volunteer, shelterId, bundle.version),
+      () => api.claimBundle(bundle.bundleId, volunteer, shelterId, reqId),
       `${volunteer} claimed ${bundle.bundleId} → ${shelterMap[shelterId]?.name || shelterId}`
     );
   };
@@ -118,10 +166,10 @@ export default function App() {
   const simulateSimultaneousRace = async () => {
     if (!state) return;
     const bundle =
-      state.bundles.find((b) => b.bundleId === raceBundleId && b.status === 'AVAILABLE') ||
-      availableBundles[0];
+      state.bundles.find((b) => b.bundleId === raceBundleId && isBundleReclaimable(b)) ||
+      claimableBundles[0];
     if (!bundle) {
-      setToast({ kind: 'err', text: 'No AVAILABLE bundle left to race. Reset demo or sort a new pile.' });
+      setToast({ kind: 'err', text: 'No claimable bundle left to race. Reset demo or sort a new pile.' });
       return;
     }
     const shelterId = targetShelters[bundle.bundleId] || state.shelters[0]?.shelterId || 'SH-HOPE';
@@ -130,8 +178,8 @@ export default function App() {
 
     setBusy(true);
     const settled = await Promise.allSettled([
-      api.claimBundle(bundle.bundleId, v1, shelterId, bundle.version),
-      api.claimBundle(bundle.bundleId, v2, shelterId, bundle.version),
+      api.claimBundle(bundle.bundleId, v1, shelterId, newRequestId()),
+      api.claimBundle(bundle.bundleId, v2, shelterId, newRequestId()),
     ]);
 
     const outcomes: RaceOutcome[] = settled.map((res, idx) => {
@@ -141,7 +189,7 @@ export default function App() {
         return {
           volunteer: vol,
           status: 'ok',
-          message: `200 OK — Locked ${bundle.bundleId} (v${bundle.version} → v${bundle.version + 1})`,
+          message: `200 OK — Locked ${bundle.bundleId} (claim ${res.value.claim.claimId})`,
           alternatives: [],
         };
       }
@@ -200,14 +248,14 @@ export default function App() {
           </div>
           <div>
             <h1>Blanket Run</h1>
-            <p>AWS SAM · DynamoDB TransactWriteItems + Streams · Concurrency-Safe Winter Relief</p>
+            <p>AWS SAM · DynamoDB TransactWriteItems + Streams · Lazy Lease Expiry · 3s Polling</p>
           </div>
         </div>
 
         <div className="topbar-controls">
           <span className="ws-pill">
-            <span className={`dot ${wsConnected ? 'live' : 'off'}`} />
-            {wsConnected ? 'WebSocket Live' : 'Polling Fallback'}
+            <span className={`dot ${pollOnline ? 'live' : 'off'}`} />
+            {pollOnline ? `Auto-Sync (3s)${lastSyncedAt ? ` · ${lastSyncedAt}` : ''}` : 'Reconnecting...'}
           </span>
 
           <label style={{ fontSize: '0.8rem', color: 'var(--muted)' }}>
@@ -234,6 +282,70 @@ export default function App() {
         </div>
       </header>
 
+      {/* Active volunteer pending reroute banner surfaced via polling */}
+      {activeVolunteerPendingReroutes.length > 0 && (
+        <div className="reroute-alert" style={{ marginTop: 12 }}>
+          <div style={{ fontWeight: 700, fontSize: '0.88rem', color: '#fcd34d' }}>
+            Pending Reroute / Surplus Action for {activeVolunteer} ({activeVolunteerPendingReroutes.length})
+          </div>
+          {activeVolunteerPendingReroutes.map((c) => {
+            const prompt = getPendingReroute(c)!;
+            return (
+              <div
+                key={c.claimId}
+                style={{
+                  marginTop: 8,
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: 10,
+                }}
+              >
+                <div style={{ fontSize: '0.82rem' }}>
+                  <strong>{c.bundleId}</strong> (v{c.version}): {prompt.reason}
+                </div>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  {prompt.suggestedShelter && (
+                    <button
+                      className="btn btn-amber"
+                      disabled={busy}
+                      onClick={() =>
+                        runAction(
+                          () =>
+                            api.rerouteClaim(
+                              c.claimId,
+                              prompt.suggestedShelter!.shelterId,
+                              c.volunteerId,
+                              c.version,
+                              newRequestId()
+                            ),
+                          `Rerouted ${c.claimId} to ${prompt.suggestedShelter!.name}`
+                        )
+                      }
+                    >
+                      <ArrowRightLeft size={13} /> Accept Reroute → {prompt.suggestedShelter.name}
+                    </button>
+                  )}
+                  <button
+                    className="btn btn-rose"
+                    disabled={busy}
+                    onClick={() =>
+                      runAction(
+                        () => api.returnClaim(c.claimId, c.volunteerId, c.version, newRequestId()),
+                        `Returned ${c.bundleId} back to collection hub.`
+                      )
+                    }
+                  >
+                    <RotateCcw size={13} /> Return to Hub
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
       {/* Toast */}
       {toast && (
         <div
@@ -247,30 +359,37 @@ export default function App() {
         </div>
       )}
 
-      {/* Conservation of Stock KPIs */}
+      {/* Conservation of Stock KPIs (4 buckets + invariant total) */}
       <section className="kpi-strip">
         <div className="kpi-card">
           <div className="kpi-label">Available at Hubs</div>
           <div className="kpi-value" style={{ color: '#34d399' }}>
-            {totals.availB} Blankets · {totals.availJ} Jackets
+            {totals.availB}B · {totals.availJ}J
           </div>
         </div>
         <div className="kpi-card">
-          <div className="kpi-label">Reserved / In-Transit</div>
+          <div className="kpi-label">Reserved (Pending Pickup)</div>
+          <div className="kpi-value" style={{ color: '#38bdf8' }}>
+            {totals.resB}B · {totals.resJ}J
+          </div>
+        </div>
+        <div className="kpi-card">
+          <div className="kpi-label">In-Transit</div>
           <div className="kpi-value" style={{ color: '#fbbf24' }}>
-            {totals.resB} Blankets · {totals.resJ} Jackets
+            {totals.transitB}B · {totals.transitJ}J
           </div>
         </div>
         <div className="kpi-card">
           <div className="kpi-label">Delivered to Shelters</div>
           <div className="kpi-value" style={{ color: '#a5b4fc' }}>
-            {totals.delB} Blankets · {totals.delJ} Jackets
+            {totals.delB}B · {totals.delJ}J
           </div>
         </div>
         <div className="kpi-card">
           <div className="kpi-label">Total Stock Tracked</div>
           <div className="kpi-value">
-            {totals.availB + totals.resB + totals.delB}B · {totals.availJ + totals.resJ + totals.delJ}J
+            {totals.availB + totals.resB + totals.transitB + totals.delB}B ·{' '}
+            {totals.availJ + totals.resJ + totals.transitJ + totals.delJ}J
           </div>
         </div>
       </section>
@@ -283,22 +402,23 @@ export default function App() {
             Concurrency Proof: Simultaneous Double-Claim Simulator
           </div>
           <div style={{ fontSize: '0.82rem', color: 'var(--muted)', marginTop: 2 }}>
-            Fires 2 parallel <code>POST /claim</code> requests with the exact same optimistic lock{' '}
-            <code>expectedVersion</code>. DynamoDB <code>TransactWriteItems</code> guarantees only 1 succeeds.
+            Fires 2 parallel <code>POST /claim</code> requests with distinct <code>requestId</code>s. DynamoDB{' '}
+            <code>TransactWriteItems</code> guards on <code>status = AVAILABLE OR leaseExpiresAt &lt; :now</code>{' '}
+            so exactly 1 wins.
           </div>
         </div>
 
         <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
           <select value={raceBundleId} onChange={(e) => setRaceBundleId(e.target.value)}>
-            {availableBundles.map((b) => (
+            {claimableBundles.map((b) => (
               <option key={b.bundleId} value={b.bundleId}>
-                {b.bundleId} ({b.blankets}B/{b.jackets}J · v{b.version})
+                {b.bundleId} ({b.blankets}B/{b.jackets}J · {b.status === 'CLAIMED' ? 'expired' : 'avail'})
               </option>
             ))}
           </select>
           <button
             className="btn btn-primary"
-            disabled={busy || availableBundles.length === 0}
+            disabled={busy || claimableBundles.length === 0}
             onClick={simulateSimultaneousRace}
           >
             <Zap size={14} /> Race Maya vs Kabir
@@ -333,7 +453,7 @@ export default function App() {
                         onClick={() => {
                           const target = state.shelters[0]?.shelterId || 'SH-HOPE';
                           runAction(
-                            () => api.claimBundle(alt.bundleId, out.volunteer, target, alt.version),
+                            () => api.claimBundle(alt.bundleId, out.volunteer, target, newRequestId()),
                             `${out.volunteer} claimed fallback ${alt.bundleId}`
                           );
                         }}
@@ -404,12 +524,16 @@ export default function App() {
                     <div className="card-title">{cp.name}</div>
                     <div className="card-sub">{cp.neighborhood}</div>
                   </div>
-                  <div style={{ textAlign: 'right', fontSize: '0.8rem' }}>
+                  <div style={{ textAlign: 'right', fontSize: '0.78rem' }}>
                     <div style={{ color: '#34d399', fontWeight: 600 }}>
                       Avail: {cp.availableBlankets}B / {cp.availableJackets}J
                     </div>
-                    <div style={{ color: '#fbbf24' }}>
+                    <div style={{ color: '#38bdf8' }}>
                       Reserved: {cp.reservedBlankets}B / {cp.reservedJackets}J
+                    </div>
+                    <div style={{ color: '#fbbf24' }}>
+                      In-Transit: {cp.inTransitBlankets || 0}B / {cp.inTransitJackets || 0}J · Del:{' '}
+                      {cp.deliveredBlankets || 0}B / {cp.deliveredJackets || 0}J
                     </div>
                   </div>
                 </div>
@@ -419,61 +543,64 @@ export default function App() {
 
           {/* Bundles list */}
           <div className="stack">
-            {state.bundles.map((b) => (
-              <div key={b.bundleId} className="card">
-                <div className="card-row">
-                  <div>
-                    <div className="card-title">
-                      {b.label}{' '}
-                      <span className="version-tag">
-                        {b.bundleId} · v{b.version}
-                      </span>
+            {state.bundles.map((b) => {
+              const expiredLease =
+                b.status === 'CLAIMED' && b.leaseExpiresAt != null && b.leaseExpiresAt < nowEpoch;
+              const canClaim = b.status === 'AVAILABLE' || expiredLease;
+              return (
+                <div key={b.bundleId} className="card">
+                  <div className="card-row">
+                    <div>
+                      <div className="card-title">
+                        {b.label}{' '}
+                        <span className="version-tag">
+                          {b.bundleId} · v{b.version}
+                        </span>
+                      </div>
+                      <div className="card-sub">
+                        {b.blankets} Blankets · {b.jackets} Jackets · {b.notes}
+                      </div>
                     </div>
-                    <div className="card-sub">
-                      {b.blankets} Blankets · {b.jackets} Jackets · {b.notes}
-                    </div>
+                    <span className={`badge ${expiredLease ? 'EXPIRED' : b.status}`}>
+                      {expiredLease ? 'LEASE EXPIRED' : b.status}
+                    </span>
                   </div>
-                  <span className={`badge ${b.status}`}>{b.status}</span>
-                </div>
 
-                {b.status === 'AVAILABLE' ? (
-                  <div
-                    style={{
-                      display: 'flex',
-                      gap: 8,
-                      marginTop: 10,
-                      alignItems: 'center',
-                      flexWrap: 'wrap',
-                    }}
-                  >
-                    <select
-                      value={targetShelters[b.bundleId] || state.shelters[0]?.shelterId || ''}
-                      onChange={(e) =>
-                        setTargetShelters((prev) => ({ ...prev, [b.bundleId]: e.target.value }))
-                      }
-                      style={{ flex: 1, minWidth: 160 }}
+                  {canClaim ? (
+                    <div
+                      style={{
+                        display: 'flex',
+                        gap: 8,
+                        marginTop: 10,
+                        alignItems: 'center',
+                        flexWrap: 'wrap',
+                      }}
                     >
-                      {state.shelters.map((s) => (
-                        <option key={s.shelterId} value={s.shelterId}>
-                          → {s.name} ({s.urgency})
-                        </option>
-                      ))}
-                    </select>
-                    <button
-                      className="btn btn-primary"
-                      disabled={busy}
-                      onClick={() => handleClaim(b)}
-                    >
-                      Claim as {activeVolunteer.split(' ')[0]}
-                    </button>
-                  </div>
-                ) : (
-                  <div className="card-sub" style={{ marginTop: 8 }}>
-                    Claimed by <strong>{b.claimedBy}</strong>
-                  </div>
-                )}
-              </div>
-            ))}
+                      <select
+                        value={targetShelters[b.bundleId] || state.shelters[0]?.shelterId || ''}
+                        onChange={(e) =>
+                          setTargetShelters((prev) => ({ ...prev, [b.bundleId]: e.target.value }))
+                        }
+                        style={{ flex: 1, minWidth: 160 }}
+                      >
+                        {state.shelters.map((s) => (
+                          <option key={s.shelterId} value={s.shelterId}>
+                            → {s.name} ({s.urgency})
+                          </option>
+                        ))}
+                      </select>
+                      <button className="btn btn-primary" disabled={busy} onClick={() => handleClaim(b)}>
+                        {expiredLease ? 'Reclaim' : 'Claim'} as {activeVolunteer.split(' ')[0]}
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="card-sub" style={{ marginTop: 8 }}>
+                      Claimed by <strong>{b.claimedBy}</strong>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </div>
         </section>
 
@@ -640,6 +767,8 @@ export default function App() {
             ) : (
               state.claims.map((c) => {
                 const target = shelterMap[c.targetShelterId];
+                const prompt = getPendingReroute(c);
+                const isActive = c.status === 'CLAIMED' || c.status === 'IN_TRANSIT';
                 return (
                   <div key={c.claimId} className="card">
                     <div className="card-row">
@@ -649,20 +778,33 @@ export default function App() {
                         </div>
                         <div className="card-sub">
                           {c.volunteerId} · {c.blankets}B / {c.jackets}J ·{' '}
-                          <span className="version-tag">{c.claimId}</span>
+                          <span className="version-tag">
+                            {c.claimId} · v{c.version}
+                          </span>
                         </div>
                       </div>
-                      <span className={`badge ${c.status}`}>{c.status}</span>
+                      <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                        {c.hasSurplus && isActive && (
+                          <span className="badge SURPLUS">
+                            SURPLUS +{c.surplusBlankets || 0}B/+{c.surplusJackets || 0}J
+                          </span>
+                        )}
+                        <span className={`badge ${c.status}`}>{c.status}</span>
+                      </div>
                     </div>
 
-                    {c.reroutePrompt && (
+                    {prompt && isActive && (
                       <div className="reroute-alert">
                         <div style={{ fontWeight: 700, fontSize: '0.82rem', color: '#fcd34d' }}>
-                          Mid-Route Reroute Alert
+                          {prompt.type === 'CLAIM_SURPLUS'
+                            ? 'Whole-Bundle Surplus Detected'
+                            : prompt.type === 'URGENT_SHELTER_SPIKE'
+                              ? 'Urgent Shelter Reroute Request'
+                              : 'Mid-Route Reroute Alert'}
                         </div>
-                        <div style={{ fontSize: '0.78rem', marginTop: 3 }}>{c.reroutePrompt.reason}</div>
+                        <div style={{ fontSize: '0.78rem', marginTop: 3 }}>{prompt.reason}</div>
                         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 8 }}>
-                          {c.reroutePrompt.suggestedShelter && (
+                          {prompt.suggestedShelter && (
                             <button
                               className="btn btn-amber"
                               disabled={busy}
@@ -671,16 +813,17 @@ export default function App() {
                                   () =>
                                     api.rerouteClaim(
                                       c.claimId,
-                                      c.reroutePrompt!.suggestedShelter!.shelterId,
-                                      c.volunteerId
+                                      prompt.suggestedShelter!.shelterId,
+                                      c.volunteerId,
+                                      c.version,
+                                      newRequestId()
                                     ),
-                                  `Rerouted ${c.claimId} to ${c.reroutePrompt!.suggestedShelter!.name}`
+                                  `Rerouted ${c.claimId} to ${prompt.suggestedShelter!.name}`
                                 )
                               }
                             >
                               <ArrowRightLeft size={13} /> Accept Reroute →{' '}
-                              {c.reroutePrompt.suggestedShelter.name} (
-                              {c.reroutePrompt.suggestedShelter.distanceKm}km)
+                              {prompt.suggestedShelter.name} ({prompt.suggestedShelter.distanceKm}km)
                             </button>
                           )}
                           <button
@@ -688,7 +831,7 @@ export default function App() {
                             disabled={busy}
                             onClick={() =>
                               runAction(
-                                () => api.returnClaim(c.claimId, c.volunteerId),
+                                () => api.returnClaim(c.claimId, c.volunteerId, c.version, newRequestId()),
                                 `Returned ${c.bundleId} surplus back to hub.`
                               )
                             }
@@ -699,7 +842,7 @@ export default function App() {
                       </div>
                     )}
 
-                    {(c.status === 'CLAIMED' || c.status === 'IN_TRANSIT') && (
+                    {isActive && (
                       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 10 }}>
                         {c.status === 'CLAIMED' && (
                           <>
@@ -708,7 +851,7 @@ export default function App() {
                               disabled={busy}
                               onClick={() =>
                                 runAction(
-                                  () => api.pickupClaim(c.claimId, c.volunteerId),
+                                  () => api.pickupClaim(c.claimId, c.volunteerId, c.version, newRequestId()),
                                   `${c.volunteerId} picked up ${c.bundleId} (now IN_TRANSIT).`
                                 )
                               }
@@ -721,11 +864,11 @@ export default function App() {
                               onClick={() =>
                                 runAction(
                                   () => api.expireClaim(c.claimId),
-                                  `TTL lease expired for ${c.claimId}; ${c.bundleId} is AVAILABLE again.`
+                                  `Lease expired for ${c.claimId}; ${c.bundleId} is AVAILABLE again.`
                                 )
                               }
                             >
-                              Simulate TTL Expiry
+                              Release Lease
                             </button>
                           </>
                         )}
@@ -734,7 +877,7 @@ export default function App() {
                           disabled={busy}
                           onClick={() =>
                             runAction(
-                              () => api.deliverClaim(c.claimId, c.volunteerId),
+                              () => api.deliverClaim(c.claimId, c.volunteerId, c.version, newRequestId()),
                               `Delivered ${c.bundleId} to ${target?.name || c.targetShelterId}!`
                             )
                           }

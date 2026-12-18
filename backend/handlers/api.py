@@ -8,7 +8,6 @@ from typing import Any
 from core.models import ConflictError, NotFoundError, ValidationError
 from core.service import BlanketRunService
 from core.store import DynamoStore
-from handlers.ws import broadcast_ws
 
 _SERVICE: BlanketRunService | None = None
 
@@ -16,7 +15,7 @@ _SERVICE: BlanketRunService | None = None
 def _get_service() -> BlanketRunService:
     global _SERVICE
     if _SERVICE is None:
-        _SERVICE = BlanketRunService(DynamoStore(), broadcaster=broadcast_ws)
+        _SERVICE = BlanketRunService(DynamoStore())
     return _SERVICE
 
 
@@ -111,6 +110,11 @@ def lambda_handler(event: dict[str, Any], _context: Any, service: BlanketRunServ
                 expected_version=ver,
                 request_id=body.get("requestId"),
             )
+            return _resp(200, {"claim": claim, "state": svc.get_state()})
+
+        if method == "POST" and "/claims/" in path and path.endswith("/expire"):
+            claim_id = params.get("claimId") or path.split("/")[-2]
+            claim = svc.expire_claim_lease(claim_id)
             return _resp(200, {"claim": claim, "state": svc.get_state()})
 
         if method == "PATCH" and "/shelters/" in path and path.endswith("/needs"):
