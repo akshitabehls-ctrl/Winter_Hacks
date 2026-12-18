@@ -1,72 +1,595 @@
-"""Concurrency, mid-route reconciliation, TTL expiry, and SAM Lambda handler tests."""
+"""Comprehensive correctness, concurrency, idempotency, lazy-expiry, and invariant tests.
+
+Runs against BOTH MemoryStore and DynamoStore (via moto mock_aws).
+"""
 
 from __future__ import annotations
 
 import json
+import os
+import random
 import sys
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any, Iterator
 
+import boto3
 import pytest
+from moto import mock_aws
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from core.models import BundleStatus, ClaimStatus, ConflictError, Urgency, ValidationError
+from core.models import (
+    BundleStatus,
+    ClaimStatus,
+    ConflictError,
+    LedgerEvent,
+    Urgency,
+    ValidationError,
+)
 from core.service import BlanketRunService
-from core.store import MemoryStore
+from core.store import DynamoStore, MemoryStore
 from handlers import api as api_handler
 from handlers import streams as stream_handler
 
 
-def make_service() -> BlanketRunService:
-    return BlanketRunService(MemoryStore())
+class FakeClock:
+    def __init__(self, start: int = 1_750_000_000) -> None:
+        self.now = start
+
+    def __call__(self) -> int:
+        return self.now
+
+    def advance(self, seconds: int) -> None:
+        self.now += seconds
 
 
-def test_simultaneous_claim_race_allows_exactly_one_winner() -> None:
-    svc = make_service()
-    before_point = svc.store.get_point("CP-NORTH")
-    bundle = svc.store.get_bundle("B-101")
+def _create_moto_tables() -> None:
+    ddb = boto3.client("dynamodb", region_name="ap-south-1")
+    table_defs = [
+        ("test-points", "pointId"),
+        ("test-bundles", "bundleId"),
+        ("test-shelters", "shelterId"),
+        ("test-claims", "claimId"),
+        ("test-ledger", "entryId"),
+        ("test-idempotency", "requestId"),
+    ]
+    for name, pk in table_defs:
+        ddb.create_table(
+            TableName=name,
+            KeySchema=[{"AttributeName": pk, "KeyType": "HASH"}],
+            AttributeDefinitions=[{"AttributeName": pk, "AttributeType": "S"}],
+            BillingMode="PAY_PER_REQUEST",
+        )
 
-    def attempt_claim(idx: int) -> tuple[str, object]:
+
+@pytest.fixture(params=["memory", "dynamo"])
+def svc_and_clock(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[BlanketRunService, FakeClock]]:
+    clock = FakeClock()
+    if request.param == "memory":
+        yield BlanketRunService(MemoryStore(), clock=clock), clock
+        return
+
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
+    monkeypatch.setenv("AWS_SECURITY_TOKEN", "testing")
+    monkeypatch.setenv("AWS_SESSION_TOKEN", "testing")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "ap-south-1")
+    monkeypatch.setenv("COLLECTION_POINTS_TABLE", "test-points")
+    monkeypatch.setenv("BUNDLES_TABLE", "test-bundles")
+    monkeypatch.setenv("SHELTERS_TABLE", "test-shelters")
+    monkeypatch.setenv("CLAIMS_TABLE", "test-claims")
+    monkeypatch.setenv("LEDGER_TABLE", "test-ledger")
+    monkeypatch.setenv("IDEMPOTENCY_TABLE", "test-idempotency")
+
+    with mock_aws():
+        _create_moto_tables()
+        store = DynamoStore()
+        store.reset_seed()
+        yield BlanketRunService(store, clock=clock), clock
+
+
+def _assert_invariants(
+    svc: BlanketRunService,
+    initial_totals: dict[str, tuple[int, int]],
+) -> None:
+    snap = svc.get_state()
+    points = snap["collectionPoints"]
+    shelters = snap["shelters"]
+
+    total_reserved_b = 0
+    total_reserved_j = 0
+    total_transit_b = 0
+    total_transit_j = 0
+    total_point_del_b = 0
+    total_point_del_j = 0
+
+    for p in points:
+        pid = p["pointId"]
+        avail_b, avail_j = int(p["availableBlankets"]), int(p["availableJackets"])
+        res_b, res_j = int(p["reservedBlankets"]), int(p["reservedJackets"])
+        tr_b, tr_j = int(p["inTransitBlankets"]), int(p["inTransitJackets"])
+        del_b, del_j = int(p["deliveredBlankets"]), int(p["deliveredJackets"])
+
+        assert avail_b >= 0 and avail_j >= 0
+        assert res_b >= 0 and res_j >= 0
+        assert tr_b >= 0 and tr_j >= 0
+        assert del_b >= 0 and del_j >= 0
+
+        exp_b, exp_j = initial_totals[pid]
+        assert avail_b + res_b + tr_b + del_b == exp_b, f"Blanket conservation failed at {pid}"
+        assert avail_j + res_j + tr_j + del_j == exp_j, f"Jacket conservation failed at {pid}"
+
+        total_reserved_b += res_b
+        total_reserved_j += res_j
+        total_transit_b += tr_b
+        total_transit_j += tr_j
+        total_point_del_b += del_b
+        total_point_del_j += del_j
+
+    total_committed_b = 0
+    total_committed_j = 0
+    total_shelter_del_b = 0
+    total_shelter_del_j = 0
+
+    for s in shelters:
+        assert int(s["blanketsCommitted"]) >= 0, f"Negative blanketsCommitted at {s['shelterId']}"
+        assert int(s["jacketsCommitted"]) >= 0, f"Negative jacketsCommitted at {s['shelterId']}"
+        assert int(s["blanketsDelivered"]) >= 0
+        assert int(s["jacketsDelivered"]) >= 0
+        total_committed_b += int(s["blanketsCommitted"])
+        total_committed_j += int(s["jacketsCommitted"])
+        total_shelter_del_b += int(s["blanketsDelivered"])
+        total_shelter_del_j += int(s["jacketsDelivered"])
+
+    assert total_reserved_b + total_transit_b == total_committed_b
+    assert total_reserved_j + total_transit_j == total_committed_j
+    assert total_point_del_b == total_shelter_del_b
+    assert total_point_del_j == total_shelter_del_j
+
+
+def _initial_point_totals(svc: BlanketRunService) -> dict[str, tuple[int, int]]:
+    return {
+        p["pointId"]: (int(p["availableBlankets"]), int(p["availableJackets"]))
+        for p in svc.get_state()["collectionPoints"]
+    }
+
+
+# ---------------------------------------------------------------------------
+# 1. Lazy lease expiry (different shelter & same shelter takeover)
+# ---------------------------------------------------------------------------
+def test_expired_lease_is_claimable_immediately_and_stock_exact(
+    svc_and_clock: tuple[BlanketRunService, FakeClock],
+) -> None:
+    svc, clock = svc_and_clock
+    totals = _initial_point_totals(svc)
+
+    # Volunteer 1 claims B-101 (16B/6J at CP-NORTH) for SH-HOPE with a 60s lease
+    c1 = svc.claim_bundle("B-101", volunteer_id="vol-1", shelter_id="SH-HOPE", lease_seconds=60, request_id="req-1")
+    assert c1["status"] == ClaimStatus.CLAIMED
+    assert c1["ttlEpoch"] is None  # TTL not set on active claims
+
+    # Advance clock past lease expiry (no TTL deletion needed!)
+    clock.advance(61)
+
+    # Volunteer 2 takes over B-101 immediately for a DIFFERENT shelter (SH-RAHAT)
+    c2 = svc.claim_bundle("B-101", volunteer_id="vol-2", shelter_id="SH-RAHAT", lease_seconds=1200, request_id="req-2")
+    assert c2["claimId"] != c1["claimId"]
+    assert c2["volunteerId"] == "vol-2"
+    assert c2["targetShelterId"] == "SH-RAHAT"
+
+    # Old claim was atomically marked EXPIRED (with cleanup ttlEpoch set)
+    old_claim = svc.store.get_claim(c1["claimId"])
+    assert old_claim["status"] == ClaimStatus.EXPIRED
+    assert old_claim["ttlEpoch"] is not None
+
+    # Stock and shelter counters are exact
+    _assert_invariants(svc, totals)
+    assert svc.store.get_shelter("SH-HOPE")["blanketsCommitted"] == 0
+    assert svc.store.get_shelter("SH-HOPE")["jacketsCommitted"] == 0
+    assert svc.store.get_shelter("SH-RAHAT")["blanketsCommitted"] == 16
+    assert svc.store.get_shelter("SH-RAHAT")["jacketsCommitted"] == 6
+
+    # StockLedger contains LEASE_EXPIRED and CLAIM
+    events = [e["eventType"] for e in svc.get_state()["ledger"]]
+    assert LedgerEvent.LEASE_EXPIRED in events
+    assert LedgerEvent.CLAIM in events
+
+    # Volunteer 1 can no longer pick up or deliver the expired claim
+    with pytest.raises(ConflictError):
+        svc.pickup_claim(c1["claimId"], volunteer_id="vol-1")
+    with pytest.raises(ConflictError):
+        svc.deliver_claim(c1["claimId"], volunteer_id="vol-1", expected_version=c1["version"])
+
+
+def test_expired_lease_takeover_for_same_shelter_keeps_counters_exact(
+    svc_and_clock: tuple[BlanketRunService, FakeClock],
+) -> None:
+    svc, clock = svc_and_clock
+    totals = _initial_point_totals(svc)
+
+    c1 = svc.claim_bundle("B-201", volunteer_id="vol-a", shelter_id="SH-RAHAT", lease_seconds=30)
+    clock.advance(31)
+
+    # Same shelter takeover (tests DynamoDB single-item-per-tx constraint)
+    c2 = svc.claim_bundle("B-201", volunteer_id="vol-b", shelter_id="SH-RAHAT", lease_seconds=600)
+    assert c2["claimId"] != c1["claimId"]
+    assert svc.store.get_claim(c1["claimId"])["status"] == ClaimStatus.EXPIRED
+    assert svc.store.get_shelter("SH-RAHAT")["blanketsCommitted"] == 10
+    assert svc.store.get_shelter("SH-RAHAT")["jacketsCommitted"] == 16
+    _assert_invariants(svc, totals)
+
+
+# ---------------------------------------------------------------------------
+# 2. Unexpired lease returns 409 Conflict at API layer + stale version on claim ignored
+# ---------------------------------------------------------------------------
+def test_unexpired_lease_returns_409_at_api_layer(
+    svc_and_clock: tuple[BlanketRunService, FakeClock],
+) -> None:
+    svc, clock = svc_and_clock
+
+    # First claim succeeds (even if client passed a stale expectedVersion=999 on an AVAILABLE bundle)
+    ok_resp = api_handler.lambda_handler(
+        {
+            "requestContext": {"http": {"method": "POST", "path": "/bundles/B-101/claim"}},
+            "pathParameters": {"bundleId": "B-101"},
+            "body": json.dumps(
+                {
+                    "volunteerId": "vol-1",
+                    "shelterId": "SH-HOPE",
+                    "expectedVersion": 999,
+                    "leaseSeconds": 300,
+                    "requestId": "req-api-1",
+                }
+            ),
+        },
+        None,
+        service=svc,
+    )
+    assert ok_resp["statusCode"] == 200
+
+    # Advance 100s (< 300s lease): still unexpired -> must return 409 with alternatives
+    clock.advance(100)
+    conflict_resp = api_handler.lambda_handler(
+        {
+            "requestContext": {"http": {"method": "POST", "path": "/bundles/B-101/claim"}},
+            "pathParameters": {"bundleId": "B-101"},
+            "body": json.dumps(
+                {
+                    "volunteerId": "vol-2",
+                    "shelterId": "SH-HOPE",
+                    "requestId": "req-api-2",
+                }
+            ),
+        },
+        None,
+        service=svc,
+    )
+    assert conflict_resp["statusCode"] == 409
+    body = json.loads(conflict_resp["body"])
+    assert len(body["alternatives"]) >= 1
+    assert all(a["bundleId"] != "B-101" for a in body["alternatives"])
+    assert any(e["eventType"] == LedgerEvent.CONFLICT_BLOCKED for e in body["state"]["ledger"])
+
+
+# ---------------------------------------------------------------------------
+# 3. Idempotency: replayed requestId returns original success with no duplicate
+# ---------------------------------------------------------------------------
+def test_replayed_request_id_returns_original_result_without_duplicates(
+    svc_and_clock: tuple[BlanketRunService, FakeClock],
+) -> None:
+    svc, _clock = svc_and_clock
+    totals = _initial_point_totals(svc)
+
+    # Replay claimBundle with identical requestId
+    c1 = svc.claim_bundle("B-101", volunteer_id="vol-1", shelter_id="SH-HOPE", request_id="idem-claim-1")
+    c1_replay = svc.claim_bundle("B-101", volunteer_id="vol-1", shelter_id="SH-HOPE", request_id="idem-claim-1")
+    assert c1_replay["claimId"] == c1["claimId"]
+    assert c1_replay["requestId"] == "idem-claim-1"
+    assert len(svc.store.list_claims()) == 1
+    _assert_invariants(svc, totals)
+
+    # Reusing the same requestId for a different bundle raises ValidationError
+    with pytest.raises(ValidationError):
+        svc.claim_bundle("B-102", volunteer_id="vol-1", shelter_id="SH-HOPE", request_id="idem-claim-1")
+
+    # Replay pickup with identical requestId
+    p1 = svc.pickup_claim(c1["claimId"], volunteer_id="vol-1", expected_version=c1["version"], request_id="idem-pickup-1")
+    p1_replay = svc.pickup_claim(c1["claimId"], volunteer_id="vol-1", expected_version=c1["version"], request_id="idem-pickup-1")
+    assert p1_replay["version"] == p1["version"]
+    assert p1_replay["status"] == ClaimStatus.IN_TRANSIT
+
+    # Replay reroute with identical requestId (even though claim version already advanced!)
+    r1 = svc.reroute_claim(
+        c1["claimId"],
+        new_shelter_id="SH-RAHAT",
+        volunteer_id="vol-1",
+        expected_version=p1["version"],
+        request_id="idem-reroute-1",
+    )
+    r1_replay = svc.reroute_claim(
+        c1["claimId"],
+        new_shelter_id="SH-RAHAT",
+        volunteer_id="vol-1",
+        expected_version=p1["version"],
+        request_id="idem-reroute-1",
+    )
+    assert r1_replay["targetShelterId"] == "SH-RAHAT"
+    assert r1_replay["version"] == r1["version"]
+    assert svc.store.get_shelter("SH-HOPE")["blanketsCommitted"] == 0
+    assert svc.store.get_shelter("SH-RAHAT")["blanketsCommitted"] == 16
+
+    # Replay deliver with identical requestId
+    d1 = svc.deliver_claim(
+        c1["claimId"],
+        volunteer_id="vol-1",
+        expected_version=r1["version"],
+        request_id="idem-deliver-1",
+    )
+    d1_replay = svc.deliver_claim(
+        c1["claimId"],
+        volunteer_id="vol-1",
+        expected_version=r1["version"],
+        request_id="idem-deliver-1",
+    )
+    assert d1_replay["status"] == ClaimStatus.DELIVERED
+    assert d1_replay["version"] == d1["version"]
+    assert svc.store.get_shelter("SH-RAHAT")["blanketsDelivered"] == 16
+    _assert_invariants(svc, totals)
+
+    # Replay return_claim with identical requestId on a second bundle
+    c2 = svc.claim_bundle("B-102", volunteer_id="vol-2", shelter_id="SH-HOPE", request_id="idem-claim-2")
+    ret1 = svc.return_claim(c2["claimId"], volunteer_id="vol-2", expected_version=c2["version"], request_id="idem-ret-2")
+    ret1_replay = svc.return_claim(c2["claimId"], volunteer_id="vol-2", expected_version=c2["version"], request_id="idem-ret-2")
+    assert ret1_replay["status"] == ClaimStatus.RETURNED
+    assert ret1_replay["version"] == ret1["version"]
+    _assert_invariants(svc, totals)
+
+
+# ---------------------------------------------------------------------------
+# 4. Concurrency: 20+ threads claim the same bundle simultaneously; exactly 1 wins
+# ---------------------------------------------------------------------------
+def test_concurrency_24_threads_claim_same_bundle_exactly_one_wins() -> None:
+    svc = BlanketRunService(MemoryStore())
+    totals = _initial_point_totals(svc)
+    n_threads = 24
+    barrier = threading.Barrier(n_threads)
+
+    def attempt(idx: int) -> tuple[str, Any]:
+        barrier.wait()
         try:
             claim = svc.claim_bundle(
                 bundle_id="B-101",
                 volunteer_id=f"vol-{idx}",
                 shelter_id="SH-HOPE",
-                expected_version=1,
+                request_id=f"race-req-{idx}",
             )
             return ("ok", claim)
         except ConflictError as exc:
             return ("conflict", exc)
 
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        results = list(pool.map(attempt_claim, range(8)))
+    with ThreadPoolExecutor(max_workers=n_threads) as pool:
+        results = list(pool.map(attempt, range(n_threads)))
 
     winners = [r for kind, r in results if kind == "ok"]
     conflicts = [r for kind, r in results if kind == "conflict"]
-
     assert len(winners) == 1
-    assert len(conflicts) == 7
-    for exc in conflicts:
-        assert isinstance(exc, ConflictError)
-        assert len(exc.alternatives) >= 1
-        assert all(alt["bundleId"] != "B-101" for alt in exc.alternatives)
-
-    after_point = svc.store.get_point("CP-NORTH")
-    assert after_point["availableBlankets"] == before_point["availableBlankets"] - bundle["blankets"]
-    assert after_point["reservedBlankets"] == bundle["blankets"]
-    shelter = svc.store.get_shelter("SH-HOPE")
-    assert shelter["blanketsCommitted"] == bundle["blankets"]
+    assert len(conflicts) == n_threads - 1
+    assert len(svc.store.list_claims()) == 1
+    _assert_invariants(svc, totals)
 
 
-def test_mid_route_shelter_change_triggers_reroute_and_reconciles() -> None:
-    svc = make_service()
-    claim = svc.claim_bundle("B-101", volunteer_id="vol-asha", shelter_id="SH-HOPE", expected_version=1)
-    svc.pickup_claim(claim["claimId"], volunteer_id="vol-asha")
+def test_concurrency_24_threads_takeover_expired_lease_exactly_one_wins() -> None:
+    clock = FakeClock()
+    svc = BlanketRunService(MemoryStore(), clock=clock)
+    totals = _initial_point_totals(svc)
 
-    # Shelter's need drops to zero while volunteer is IN_TRANSIT
+    initial = svc.claim_bundle("B-202", volunteer_id="vol-stale", shelter_id="SH-HOPE", lease_seconds=60)
+    clock.advance(65)
+
+    n_threads = 24
+    barrier = threading.Barrier(n_threads)
+
+    def attempt(idx: int) -> tuple[str, Any]:
+        barrier.wait()
+        try:
+            claim = svc.claim_bundle(
+                bundle_id="B-202",
+                volunteer_id=f"reclaimer-{idx}",
+                shelter_id="SH-RAHAT",
+                request_id=f"reclaim-req-{idx}",
+            )
+            return ("ok", claim)
+        except ConflictError as exc:
+            return ("conflict", exc)
+
+    with ThreadPoolExecutor(max_workers=n_threads) as pool:
+        results = list(pool.map(attempt, range(n_threads)))
+
+    winners = [r for kind, r in results if kind == "ok"]
+    conflicts = [r for kind, r in results if kind == "conflict"]
+    assert len(winners) == 1
+    assert len(conflicts) == n_threads - 1
+    assert svc.store.get_claim(initial["claimId"])["status"] == ClaimStatus.EXPIRED
+    _assert_invariants(svc, totals)
+
+
+def test_concurrency_dynamo_moto_20_threads_claim_same_bundle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify DynamoStore under 20 concurrent threads via moto."""
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "ap-south-1")
+    monkeypatch.setenv("COLLECTION_POINTS_TABLE", "test-points")
+    monkeypatch.setenv("BUNDLES_TABLE", "test-bundles")
+    monkeypatch.setenv("SHELTERS_TABLE", "test-shelters")
+    monkeypatch.setenv("CLAIMS_TABLE", "test-claims")
+    monkeypatch.setenv("LEDGER_TABLE", "test-ledger")
+    monkeypatch.setenv("IDEMPOTENCY_TABLE", "test-idempotency")
+
+    with mock_aws():
+        _create_moto_tables()
+        store = DynamoStore()
+        store.reset_seed()
+        svc = BlanketRunService(store)
+        totals = _initial_point_totals(svc)
+        n_threads = 20
+        barrier = threading.Barrier(n_threads)
+
+        def attempt(idx: int) -> tuple[str, Any]:
+            barrier.wait()
+            try:
+                claim = svc.claim_bundle(
+                    bundle_id="B-101",
+                    volunteer_id=f"ddb-vol-{idx}",
+                    shelter_id="SH-HOPE",
+                    request_id=f"ddb-race-{idx}",
+                )
+                return ("ok", claim)
+            except ConflictError as exc:
+                return ("conflict", exc)
+
+        with ThreadPoolExecutor(max_workers=n_threads) as pool:
+            results = list(pool.map(attempt, range(n_threads)))
+
+        winners = [r for kind, r in results if kind == "ok"]
+        conflicts = [r for kind, r in results if kind == "conflict"]
+        assert len(winners) == 1
+        assert len(conflicts) == n_threads - 1
+        _assert_invariants(svc, totals)
+
+
+# ---------------------------------------------------------------------------
+# 5. Randomized invariant test (claims, expiries, pickups, reroutes, returns, deliveries)
+# ---------------------------------------------------------------------------
+def test_randomized_lifecycle_preserves_conservation_and_non_negative_invariants(
+    svc_and_clock: tuple[BlanketRunService, FakeClock],
+) -> None:
+    svc, clock = svc_and_clock
+    rng = random.Random(20260319)
+    totals = _initial_point_totals(svc)
+
+    bundle_ids = [b["bundleId"] for b in svc.store.list_bundles()]
+    shelter_ids = [s["shelterId"] for s in svc.store.list_shelters()]
+    volunteers = ["vol-a", "vol-b", "vol-c", "vol-d"]
+
+    steps = 120
+    for step in range(steps):
+        action = rng.choice(["claim", "advance_time", "pickup", "reroute", "return", "deliver", "expire", "shelter_edit"])
+        active_claims = [
+            c for c in svc.store.list_claims() if c["status"] in (ClaimStatus.CLAIMED, ClaimStatus.IN_TRANSIT)
+        ]
+
+        try:
+            if action == "claim":
+                bid = rng.choice(bundle_ids)
+                vol = rng.choice(volunteers)
+                sid = rng.choice(shelter_ids)
+                lease = rng.choice([30, 60, 300])
+                svc.claim_bundle(bid, volunteer_id=vol, shelter_id=sid, lease_seconds=lease, request_id=f"rand-{step}")
+            elif action == "advance_time":
+                clock.advance(rng.choice([15, 45, 90]))
+            elif action == "pickup" and active_claims:
+                c = rng.choice(active_claims)
+                svc.pickup_claim(c["claimId"], volunteer_id=c["volunteerId"], expected_version=c["version"], request_id=f"rand-{step}")
+            elif action == "reroute" and active_claims:
+                c = rng.choice(active_claims)
+                others = [s for s in shelter_ids if s != c["targetShelterId"]]
+                svc.reroute_claim(
+                    c["claimId"],
+                    new_shelter_id=rng.choice(others),
+                    volunteer_id=c["volunteerId"],
+                    expected_version=c["version"],
+                    request_id=f"rand-{step}",
+                )
+            elif action == "return" and active_claims:
+                c = rng.choice(active_claims)
+                svc.return_claim(c["claimId"], volunteer_id=c["volunteerId"], expected_version=c["version"], request_id=f"rand-{step}")
+            elif action == "deliver" and active_claims:
+                c = rng.choice(active_claims)
+                svc.deliver_claim(c["claimId"], volunteer_id=c["volunteerId"], expected_version=c["version"], request_id=f"rand-{step}")
+            elif action == "expire" and active_claims:
+                c = rng.choice(active_claims)
+                svc.expire_claim_lease(c["claimId"])
+            elif action == "shelter_edit":
+                sid = rng.choice(shelter_ids)
+                svc.update_shelter_need(
+                    sid,
+                    blankets_needed=rng.randint(0, 40),
+                    jackets_needed=rng.randint(0, 30),
+                    urgency=rng.choice([Urgency.LOW, Urgency.MEDIUM, Urgency.HIGH, Urgency.CRITICAL]),
+                )
+        except (ConflictError, ValidationError):
+            pass
+
+        _assert_invariants(svc, totals)
+
+
+# ---------------------------------------------------------------------------
+# 6. Stale-version delivery, reroute, and return fail cleanly
+# ---------------------------------------------------------------------------
+def test_stale_version_delivery_reroute_and_return_fail_cleanly(
+    svc_and_clock: tuple[BlanketRunService, FakeClock],
+) -> None:
+    svc, _clock = svc_and_clock
+    totals = _initial_point_totals(svc)
+
+    claim = svc.claim_bundle("B-101", volunteer_id="vol-1", shelter_id="SH-HOPE", request_id="sv-1")
+    stale_v = claim["version"]  # v1
+
+    # Pickup advances claim version to v2
+    picked = svc.pickup_claim(claim["claimId"], volunteer_id="vol-1", expected_version=stale_v)
+    assert picked["version"] == stale_v + 1
+
+    # Missing version fails with 400 ValidationError
+    with pytest.raises(ValidationError):
+        svc.deliver_claim(claim["claimId"], volunteer_id="vol-1", expected_version=None)
+    with pytest.raises(ValidationError):
+        svc.reroute_claim(claim["claimId"], new_shelter_id="SH-RAHAT", volunteer_id="vol-1", expected_version=None)
+    with pytest.raises(ValidationError):
+        svc.return_claim(claim["claimId"], volunteer_id="vol-1", expected_version=None)
+
+    # Stale version fails with 409 Conflict at API layer for deliver, reroute, and return
+    for endpoint, payload in [
+        (f"/claims/{claim['claimId']}/deliver", {"volunteerId": "vol-1", "version": stale_v}),
+        (f"/claims/{claim['claimId']}/reroute", {"volunteerId": "vol-1", "newShelterId": "SH-RAHAT", "version": stale_v}),
+        (f"/claims/{claim['claimId']}/return", {"volunteerId": "vol-1", "version": stale_v}),
+    ]:
+        resp = api_handler.lambda_handler(
+            {
+                "requestContext": {"http": {"method": "POST", "path": endpoint}},
+                "pathParameters": {"claimId": claim["claimId"]},
+                "body": json.dumps(payload),
+            },
+            None,
+            service=svc,
+        )
+        assert resp["statusCode"] == 409
+        assert "Stale claim version" in json.loads(resp["body"])["error"]
+
+    # State untouched; valid current version succeeds
+    delivered = svc.deliver_claim(claim["claimId"], volunteer_id="vol-1", expected_version=picked["version"])
+    assert delivered["status"] == ClaimStatus.DELIVERED
+    _assert_invariants(svc, totals)
+
+
+# ---------------------------------------------------------------------------
+# 7. Reroute accept, return-to-hub, whole-bundle surplus, and urgent-spike reconciliation
+# ---------------------------------------------------------------------------
+def test_reroute_accept_and_return_to_hub_leave_counters_exact(
+    svc_and_clock: tuple[BlanketRunService, FakeClock],
+) -> None:
+    svc, _clock = svc_and_clock
+    totals = _initial_point_totals(svc)
+
+    # Flow A: Claim -> Pickup (IN_TRANSIT) -> Shelter need drops -> Accept Reroute -> Deliver
+    c1 = svc.claim_bundle("B-101", volunteer_id="vol-asha", shelter_id="SH-HOPE", request_id="rr-1")
+    p1 = svc.pickup_claim(c1["claimId"], volunteer_id="vol-asha", expected_version=c1["version"])
+
     res = svc.update_shelter_need("SH-HOPE", blankets_needed=0, jackets_needed=0, urgency=Urgency.LOW)
     assert len(res["rerouteAlerts"]) == 1
     suggested = res["rerouteAlerts"][0]["prompt"]["suggestedShelter"]
@@ -74,56 +597,88 @@ def test_mid_route_shelter_change_triggers_reroute_and_reconciles() -> None:
     new_shelter_id = suggested["shelterId"]
     assert new_shelter_id != "SH-HOPE"
 
-    # Volunteer accepts reroute
-    claim_version = res["rerouteAlerts"][0]["claimVersion"]
+    # Volunteer sees updated claim version via polling and accepts reroute
+    polled_c1 = svc.store.get_claim(c1["claimId"])
+    assert polled_c1["pendingReroute"] is not None
     rerouted = svc.reroute_claim(
-        claim["claimId"],
+        c1["claimId"],
         new_shelter_id=new_shelter_id,
         volunteer_id="vol-asha",
-        expected_version=claim_version,
+        expected_version=polled_c1["version"],
+        request_id="rr-accept-1",
     )
     assert rerouted["targetShelterId"] == new_shelter_id
+    assert rerouted["pendingReroute"] is None
     assert svc.store.get_shelter("SH-HOPE")["blanketsCommitted"] == 0
     assert svc.store.get_shelter(new_shelter_id)["blanketsCommitted"] == 16
+    _assert_invariants(svc, totals)
 
-    # Volunteer completes delivery at new shelter
-    delivered = svc.deliver_claim(
-        claim["claimId"],
-        volunteer_id="vol-asha",
-        expected_version=rerouted["version"],
-    )
+    delivered = svc.deliver_claim(c1["claimId"], volunteer_id="vol-asha", expected_version=rerouted["version"])
     assert delivered["status"] == ClaimStatus.DELIVERED
     assert svc.store.get_shelter(new_shelter_id)["blanketsCommitted"] == 0
     assert svc.store.get_shelter(new_shelter_id)["blanketsDelivered"] == 16
     assert svc.store.get_bundle("B-101")["status"] == BundleStatus.DELIVERED
+    _assert_invariants(svc, totals)
 
+    # Flow B: Claim -> Pickup (IN_TRANSIT) -> Return to Hub
+    c2 = svc.claim_bundle("B-201", volunteer_id="vol-kabir", shelter_id="SH-ASHA", request_id="ret-1")
+    p2 = svc.pickup_claim(c2["claimId"], volunteer_id="vol-kabir", expected_version=c2["version"])
+    assert svc.store.get_point("CP-CENTRAL")["inTransitBlankets"] == 10
 
-def test_ttl_lease_expiry_restores_available_stock() -> None:
-    svc = make_service()
-    point_before = svc.store.get_point("CP-CENTRAL")
-    claim = svc.claim_bundle("B-201", volunteer_id="vol-late", shelter_id="SH-RAHAT", expected_version=1)
-
-    expired = svc.expire_claim_lease(claim["claimId"])
-    assert expired["status"] == ClaimStatus.EXPIRED
-
-    bundle_after = svc.store.get_bundle("B-201")
-    assert bundle_after["status"] == BundleStatus.AVAILABLE
-    assert bundle_after["version"] == 3
-    assert bundle_after["claimedBy"] is None
-
-    point_after = svc.store.get_point("CP-CENTRAL")
-    assert point_after["availableBlankets"] == point_before["availableBlankets"]
-    assert point_after["reservedBlankets"] == 0
-    assert svc.store.get_shelter("SH-RAHAT")["blanketsCommitted"] == 0
-
-
-def test_pile_intake_parser_creates_bundle_and_updates_point_stock() -> None:
-    svc = make_service()
-    point_before = svc.store.get_point("CP-SOUTH")
-    bundle = svc.create_bundle_from_pile(
-        "CP-SOUTH",
-        "2 big bags: 12 wool blankets, 8 winter jackets, 3 torn",
+    returned = svc.return_claim(
+        c2["claimId"],
+        volunteer_id="vol-kabir",
+        expected_version=p2["version"],
+        request_id="ret-hub-1",
     )
+    assert returned["status"] == ClaimStatus.RETURNED
+    assert svc.store.get_bundle("B-201")["status"] == BundleStatus.AVAILABLE
+    assert svc.store.get_point("CP-CENTRAL")["inTransitBlankets"] == 0
+    assert svc.store.get_point("CP-CENTRAL")["availableBlankets"] == 24
+    assert svc.store.get_shelter("SH-ASHA")["blanketsCommitted"] == 0
+    assert svc.store.get_shelter("SH-ASHA")["jacketsCommitted"] == 0
+    _assert_invariants(svc, totals)
+
+    # Verify required StockLedger event types were recorded
+    ledger_types = {e["eventType"] for e in svc.get_state()["ledger"]}
+    assert LedgerEvent.CLAIM in ledger_types
+    assert LedgerEvent.MIDROUTE_REROUTE in ledger_types
+    assert LedgerEvent.RETURN_TO_HUB in ledger_types
+    assert LedgerEvent.DELIVERED in ledger_types
+
+
+def test_whole_bundle_surplus_flagged_and_urgent_spike_reconciles(
+    svc_and_clock: tuple[BlanketRunService, FakeClock],
+) -> None:
+    svc, _clock = svc_and_clock
+    totals = _initial_point_totals(svc)
+
+    # SH-ASHA needs 15B/15J; claiming B-101 (16B/6J) creates 1B surplus (whole-bundle claim still succeeds!)
+    c1 = svc.claim_bundle("B-101", volunteer_id="vol-1", shelter_id="SH-ASHA")
+    assert c1["hasSurplus"] is True
+    assert c1["surplusBlankets"] == 1
+    assert c1["surplusJackets"] == 0
+    assert c1["pendingReroute"] is not None
+    assert c1["pendingReroute"]["type"] == "CLAIM_SURPLUS"
+    _assert_invariants(svc, totals)
+
+    # Another shelter (SH-SEVA) escalates to CRITICAL urgency -> prompts active claim heading to lower-urgency SH-ASHA
+    c2 = svc.claim_bundle("B-201", volunteer_id="vol-2", shelter_id="SH-ASHA")
+    p2 = svc.pickup_claim(c2["claimId"], volunteer_id="vol-2", expected_version=c2["version"])
+    res = svc.update_shelter_need("SH-SEVA", blankets_needed=35, jackets_needed=25, urgency=Urgency.CRITICAL)
+    assert any(a["claimId"] == p2["claimId"] for a in res["rerouteAlerts"])
+    polled_c2 = svc.store.get_claim(p2["claimId"])
+    assert polled_c2["pendingReroute"]["type"] == "URGENT_SHELTER_SPIKE"
+    assert polled_c2["pendingReroute"]["suggestedShelter"]["shelterId"] == "SH-SEVA"
+    _assert_invariants(svc, totals)
+
+
+def test_pile_intake_parser_and_stream_reconciliation_idempotent(
+    svc_and_clock: tuple[BlanketRunService, FakeClock],
+) -> None:
+    svc, _clock = svc_and_clock
+    point_before = svc.store.get_point("CP-SOUTH")
+    bundle = svc.create_bundle_from_pile("CP-SOUTH", "2 big bags: 12 wool blankets, 8 winter jackets, 3 torn")
     assert bundle["blankets"] == 12
     assert bundle["jackets"] == 8
     assert "3 damaged excluded" in bundle["notes"]
@@ -134,52 +689,11 @@ def test_pile_intake_parser_creates_bundle_and_updates_point_stock() -> None:
     with pytest.raises(ValidationError):
         svc.create_bundle_from_pile("CP-SOUTH", "empty box nothing usable")
 
+    # Stream handler reconciles shelter need change idempotently and ignores TTL REMOVE events
+    claim = svc.claim_bundle("B-101", volunteer_id="vol-1", shelter_id="SH-HOPE")
+    svc.update_shelter_need("SH-HOPE", blankets_needed=0, jackets_needed=0, urgency=Urgency.LOW)
+    v_after_api = svc.store.get_claim(claim["claimId"])["version"]
 
-def test_sam_api_and_stream_lambda_handlers() -> None:
-    svc = make_service()
-
-    # Claim via API Lambda handler
-    ok_resp = api_handler.lambda_handler(
-        {
-            "requestContext": {"http": {"method": "POST", "path": "/bundles/B-101/claim"}},
-            "pathParameters": {"bundleId": "B-101"},
-            "body": json.dumps({"volunteerId": "vol-1", "shelterId": "SH-HOPE", "expectedVersion": 1}),
-        },
-        None,
-        service=svc,
-    )
-    assert ok_resp["statusCode"] == 200
-    claim_id = json.loads(ok_resp["body"])["claim"]["claimId"]
-
-    # Competing claim returns 409 with alternatives
-    conflict_resp = api_handler.lambda_handler(
-        {
-            "requestContext": {"http": {"method": "POST", "path": "/bundles/B-101/claim"}},
-            "pathParameters": {"bundleId": "B-101"},
-            "body": json.dumps({"volunteerId": "vol-2", "shelterId": "SH-HOPE", "expectedVersion": 1}),
-        },
-        None,
-        service=svc,
-    )
-    assert conflict_resp["statusCode"] == 409
-    assert len(json.loads(conflict_resp["body"])["alternatives"]) >= 1
-
-    # DynamoDB Streams Shelter MODIFY event reconciles routes idempotently;
-    # TTL REMOVE events on ClaimsTable are cleanup-only (lazy expiry enforces leases)
-    svc.store.update_shelter_need(
-        "SH-HOPE",
-        0,
-        0,
-        Urgency.LOW,
-        {
-            "entryId": "LED-TEST",
-            "eventType": "SHELTER_NEED_UPDATED",
-            "timestamp": "2026-12-18T00:00:00Z",
-            "actor": "SH-HOPE",
-            "summary": "need dropped",
-            "details": {},
-        },
-    )
     stream_res = stream_handler.lambda_handler(
         {
             "Records": [
@@ -204,7 +718,7 @@ def test_sam_api_and_stream_lambda_handlers() -> None:
                     "eventName": "REMOVE",
                     "dynamodb": {
                         "OldImage": {
-                            "claimId": {"S": claim_id},
+                            "claimId": {"S": claim["claimId"]},
                             "status": {"S": ClaimStatus.EXPIRED},
                         }
                     },
@@ -216,4 +730,79 @@ def test_sam_api_and_stream_lambda_handlers() -> None:
     )
     assert stream_res["reconciledShelters"] == 1
     assert stream_res["ignoredTtlRemovals"] == 1
-    assert svc.store.get_claim(claim_id)["pendingReroute"] is not None
+    # Repeated stream trigger did NOT needlessly bump claim version again
+    assert svc.store.get_claim(claim["claimId"])["version"] == v_after_api
+
+
+def test_concurrent_replayed_request_id_returns_single_claim() -> None:
+    svc = BlanketRunService(MemoryStore())
+    totals = _initial_point_totals(svc)
+    n_threads = 10
+    barrier = threading.Barrier(n_threads)
+
+    def replay_same_req(_idx: int) -> dict[str, Any]:
+        barrier.wait()
+        return svc.claim_bundle(
+            bundle_id="B-101",
+            volunteer_id="vol-retry",
+            shelter_id="SH-HOPE",
+            request_id="same-retry-key-42",
+        )
+
+    with ThreadPoolExecutor(max_workers=n_threads) as pool:
+        results = list(pool.map(replay_same_req, range(n_threads)))
+
+    claim_ids = {r["claimId"] for r in results}
+    assert len(claim_ids) == 1
+    assert len(svc.store.list_claims()) == 1
+    _assert_invariants(svc, totals)
+
+
+def test_local_fastapi_server_http_endpoints() -> None:
+    from fastapi.testclient import TestClient
+    import local_server
+
+    local_server.store.reset_seed()
+    client = TestClient(local_server.app)
+
+    state_resp = client.get("/state")
+    assert state_resp.status_code == 200
+    assert "serverTimeEpoch" in state_resp.json()
+
+    c1 = client.post(
+        "/bundles/B-101/claim",
+        json={"volunteerId": "vol-http-1", "shelterId": "SH-HOPE", "requestId": "http-req-1"},
+    )
+    assert c1.status_code == 200
+    claim = c1.json()["claim"]
+
+    # Replay returns same claim
+    c1_dup = client.post(
+        "/bundles/B-101/claim",
+        json={"volunteerId": "vol-http-1", "shelterId": "SH-HOPE", "requestId": "http-req-1"},
+    )
+    assert c1_dup.status_code == 200
+    assert c1_dup.json()["claim"]["claimId"] == claim["claimId"]
+
+    # Competing volunteer gets 409
+    c2 = client.post(
+        "/bundles/B-101/claim",
+        json={"volunteerId": "vol-http-2", "shelterId": "SH-HOPE", "requestId": "http-req-2"},
+    )
+    assert c2.status_code == 409
+
+    # Stale deliver fails with 409
+    bad_deliv = client.post(
+        f"/claims/{claim['claimId']}/deliver",
+        json={"volunteerId": "vol-http-1", "version": 99},
+    )
+    assert bad_deliv.status_code == 409
+
+    # Valid deliver succeeds with 200
+    ok_deliv = client.post(
+        f"/claims/{claim['claimId']}/deliver",
+        json={"volunteerId": "vol-http-1", "version": claim["version"], "requestId": "http-del-1"},
+    )
+    assert ok_deliv.status_code == 200
+    assert ok_deliv.json()["claim"]["status"] == ClaimStatus.DELIVERED
+
