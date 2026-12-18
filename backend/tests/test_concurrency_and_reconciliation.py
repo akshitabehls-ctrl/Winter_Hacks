@@ -420,21 +420,29 @@ def test_concurrency_24_threads_takeover_expired_lease_exactly_one_wins() -> Non
 def test_concurrency_dynamo_moto_20_threads_claim_same_bundle(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify DynamoStore under 20 concurrent threads via moto."""
-    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
-    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
-    monkeypatch.setenv("AWS_DEFAULT_REGION", "ap-south-1")
-    monkeypatch.setenv("COLLECTION_POINTS_TABLE", "test-points")
-    monkeypatch.setenv("BUNDLES_TABLE", "test-bundles")
-    monkeypatch.setenv("SHELTERS_TABLE", "test-shelters")
-    monkeypatch.setenv("CLAIMS_TABLE", "test-claims")
-    monkeypatch.setenv("LEDGER_TABLE", "test-ledger")
-    monkeypatch.setenv("IDEMPOTENCY_TABLE", "test-idempotency")
+    """Verify DynamoStore under 20 concurrent threads via moto.
+
+    Note: moto's in-memory DynamoDBBackend.transact_write_items does not hold an internal
+    lock (unlike real AWS DynamoDB), so we wrap the mock client's transact_write_items in a
+    lock to emulate server-side atomic commit serialization while all 20 threads race through
+    BlanketRunService and DynamoStore reads/condition checks concurrently.
+    """
+    _setup_moto_env(monkeypatch)
 
     with mock_aws():
         _create_moto_tables()
         store = DynamoStore()
         store.reset_seed()
+
+        tx_lock = threading.Lock()
+        real_tx = store._client.transact_write_items
+
+        def serialized_moto_tx(**kwargs: Any) -> Any:
+            with tx_lock:
+                return real_tx(**kwargs)
+
+        monkeypatch.setattr(store._client, "transact_write_items", serialized_moto_tx)
+
         svc = BlanketRunService(store)
         totals = _initial_point_totals(svc)
         n_threads = 20
