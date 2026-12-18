@@ -79,6 +79,9 @@ class Store(Protocol):
         now_epoch: int,
         idempotency_key: str | None = None,
         request_id: str | None = None,
+        has_surplus: bool = False,
+        surplus_blankets: int = 0,
+        surplus_jackets: int = 0,
     ) -> dict[str, Any]: ...
     def tx_return_or_expire_claim(
         self,
@@ -445,6 +448,9 @@ class MemoryStore:
         now_epoch: int,
         idempotency_key: str | None = None,
         request_id: str | None = None,
+        has_surplus: bool = False,
+        surplus_blankets: int = 0,
+        surplus_jackets: int = 0,
     ) -> dict[str, Any]:
         with self._lock:
             replay = self._check_idempotency(idempotency_key, claim_id)
@@ -493,6 +499,9 @@ class MemoryStore:
             claim["version"] = current_ver + 1
             claim["pendingReroute"] = None
             claim["reroutePrompt"] = None
+            claim["hasSurplus"] = bool(has_surplus)
+            claim["surplusBlankets"] = int(surplus_blankets)
+            claim["surplusJackets"] = int(surplus_jackets)
             if request_id is not None:
                 claim["lastRequestId"] = request_id
             self._ledger.append(copy.deepcopy(ledger_entry))
@@ -693,6 +702,9 @@ class DynamoStore:
         item.setdefault("reroutePrompt", item.get("pendingReroute"))
         item.setdefault("leaseExpiresAt", None)
         item.setdefault("ttlEpoch", None)
+        item.setdefault("hasSurplus", False)
+        item.setdefault("surplusBlankets", 0)
+        item.setdefault("surplusJackets", 0)
         return item
 
     @staticmethod
@@ -1391,6 +1403,9 @@ class DynamoStore:
         now_epoch: int,
         idempotency_key: str | None = None,
         request_id: str | None = None,
+        has_surplus: bool = False,
+        surplus_blankets: int = 0,
+        surplus_jackets: int = 0,
     ) -> dict[str, Any]:
         replay = self._get_idempotency(idempotency_key, claim_id)
         if replay is not None:
@@ -1421,13 +1436,19 @@ class DynamoStore:
         expected_status = claim["status"]
 
         claim_cond = "#s = :expectedStatus AND #v = :ver AND volunteerId = :vol"
-        upd_set = "targetShelterId = :newS, previousShelterId = :oldS"
+        upd_set = (
+            "targetShelterId = :newS, previousShelterId = :oldS, "
+            "hasSurplus = :hs, surplusBlankets = :sb, surplusJackets = :sj"
+        )
         claim_vals: dict[str, Any] = {
             ":expectedStatus": {"S": expected_status},
             ":ver": {"N": str(expected_version)},
             ":vol": {"S": volunteer_id},
             ":newS": {"S": new_shelter_id},
             ":oldS": {"S": claim["targetShelterId"]},
+            ":hs": {"BOOL": bool(has_surplus)},
+            ":sb": {"N": str(int(surplus_blankets))},
+            ":sj": {"N": str(int(surplus_jackets))},
             ":one": {"N": "1"},
         }
         if request_id is not None:
@@ -1443,6 +1464,9 @@ class DynamoStore:
         expected_claim["version"] = current_ver + 1
         expected_claim["pendingReroute"] = None
         expected_claim["reroutePrompt"] = None
+        expected_claim["hasSurplus"] = bool(has_surplus)
+        expected_claim["surplusBlankets"] = int(surplus_blankets)
+        expected_claim["surplusJackets"] = int(surplus_jackets)
         if request_id is not None:
             expected_claim["lastRequestId"] = request_id
 

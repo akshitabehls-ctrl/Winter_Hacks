@@ -164,23 +164,56 @@ def test_sam_api_and_stream_lambda_handlers() -> None:
     assert conflict_resp["statusCode"] == 409
     assert len(json.loads(conflict_resp["body"])["alternatives"]) >= 1
 
-    # DynamoDB Streams TTL REMOVE event releases expired claim
+    # DynamoDB Streams Shelter MODIFY event reconciles routes idempotently;
+    # TTL REMOVE events on ClaimsTable are cleanup-only (lazy expiry enforces leases)
+    svc.store.update_shelter_need(
+        "SH-HOPE",
+        0,
+        0,
+        Urgency.LOW,
+        {
+            "entryId": "LED-TEST",
+            "eventType": "SHELTER_NEED_UPDATED",
+            "timestamp": "2026-12-18T00:00:00Z",
+            "actor": "SH-HOPE",
+            "summary": "need dropped",
+            "details": {},
+        },
+    )
     stream_res = stream_handler.lambda_handler(
         {
             "Records": [
+                {
+                    "eventName": "MODIFY",
+                    "dynamodb": {
+                        "OldImage": {
+                            "shelterId": {"S": "SH-HOPE"},
+                            "blanketsNeeded": {"N": "28"},
+                            "jacketsNeeded": {"N": "12"},
+                            "urgency": {"S": Urgency.CRITICAL},
+                        },
+                        "NewImage": {
+                            "shelterId": {"S": "SH-HOPE"},
+                            "blanketsNeeded": {"N": "0"},
+                            "jacketsNeeded": {"N": "0"},
+                            "urgency": {"S": Urgency.LOW},
+                        },
+                    },
+                },
                 {
                     "eventName": "REMOVE",
                     "dynamodb": {
                         "OldImage": {
                             "claimId": {"S": claim_id},
-                            "status": {"S": ClaimStatus.CLAIMED},
+                            "status": {"S": ClaimStatus.EXPIRED},
                         }
                     },
-                }
+                },
             ]
         },
         None,
         service=svc,
     )
-    assert stream_res["expiredClaims"] == 1
-    assert svc.store.get_bundle("B-101")["status"] == BundleStatus.AVAILABLE
+    assert stream_res["reconciledShelters"] == 1
+    assert stream_res["ignoredTtlRemovals"] == 1
+    assert svc.store.get_claim(claim_id)["pendingReroute"] is not None

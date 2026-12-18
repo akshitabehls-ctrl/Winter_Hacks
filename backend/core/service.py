@@ -11,6 +11,7 @@ from .models import (
     ClaimStatus,
     ConflictError,
     LedgerEvent,
+    Urgency,
     ValidationError,
     haversine_km,
     parse_donation_pile,
@@ -142,23 +143,55 @@ class BlanketRunService:
         cleanup_ttl_epoch = now_epoch + CLEANUP_TTL_SECONDS
 
         bundle = self.store.get_bundle(bundle_id)
+        shelter = self.store.get_shelter(shelter_id)
+        rem_b, rem_j = shelter_remaining_need(shelter)
+        bundle_b = int(bundle["blankets"])
+        bundle_j = int(bundle["jackets"])
+        surplus_b = max(0, bundle_b - rem_b)
+        surplus_j = max(0, bundle_j - rem_j)
+        has_surplus = surplus_b > 0 or surplus_j > 0
+
+        pending_reroute = None
+        if has_surplus:
+            candidates = self._rank_reroute_shelters(
+                shelter,
+                {"blankets": bundle_b, "jackets": bundle_j},
+                self.store.list_shelters(),
+            )
+            best = candidates[0] if candidates else None
+            pending_reroute = {
+                "type": "CLAIM_SURPLUS",
+                "reason": (
+                    f"Whole-bundle claim ({bundle_b}B/{bundle_j}J) exceeds {shelter['name']}'s remaining need "
+                    f"({rem_b}B/{rem_j}J) by {surplus_b}B/{surplus_j}J surplus. "
+                    "Accept reroute to a higher-need shelter or return to hub."
+                ),
+                "excessBlankets": surplus_b,
+                "excessJackets": surplus_j,
+                "suggestedShelter": best,
+                "createdAt": utc_now_iso(),
+            }
+
         claim = {
             "claimId": new_id("CLM"),
             "bundleId": bundle_id,
             "pointId": bundle["pointId"],
             "volunteerId": volunteer_id,
             "targetShelterId": shelter_id,
-            "blankets": int(bundle["blankets"]),
-            "jackets": int(bundle["jackets"]),
+            "blankets": bundle_b,
+            "jackets": bundle_j,
             "status": ClaimStatus.CLAIMED,
             "version": 1,
             "requestId": req_id,
             "lastRequestId": req_id,
             "leaseExpiresAt": lease_expires_at,
             "ttlEpoch": None,
+            "hasSurplus": has_surplus,
+            "surplusBlankets": surplus_b,
+            "surplusJackets": surplus_j,
             "createdAt": utc_now_iso(),
-            "pendingReroute": None,
-            "reroutePrompt": None,
+            "pendingReroute": pending_reroute,
+            "reroutePrompt": pending_reroute,
         }
         ledger = {
             "entryId": new_id("LED"),
@@ -307,6 +340,14 @@ class BlanketRunService:
         req_id = (request_id or "").strip() or None
         idem_key = f"REROUTE:{claim_id}:{req_id}" if req_id else None
         now_epoch = self._now_epoch()
+
+        existing_claim = self.store.get_claim(claim_id)
+        new_shelter = self.store.get_shelter(new_shelter_id)
+        rem_b, rem_j = shelter_remaining_need(new_shelter)
+        surplus_b = max(0, int(existing_claim["blankets"]) - rem_b)
+        surplus_j = max(0, int(existing_claim["jackets"]) - rem_j)
+        has_surplus = surplus_b > 0 or surplus_j > 0
+
         ledger = {
             "entryId": new_id("LED"),
             "eventType": LedgerEvent.MIDROUTE_REROUTE,
@@ -324,6 +365,9 @@ class BlanketRunService:
             now_epoch=now_epoch,
             idempotency_key=idem_key,
             request_id=req_id,
+            has_surplus=has_surplus,
+            surplus_blankets=surplus_b,
+            surplus_jackets=surplus_j,
         )
         self._emit_state(LedgerEvent.MIDROUTE_REROUTE, {"claim": claim})
         return claim
@@ -412,56 +456,147 @@ class BlanketRunService:
         self._emit_state(LedgerEvent.SHELTER_NEED_UPDATED, {"shelter": updated, "rerouteAlerts": reroute_alerts})
         return {"shelter": updated, "rerouteAlerts": reroute_alerts}
 
+    @staticmethod
+    def _prompt_equivalent(existing: dict[str, Any] | None, new_prompt: dict[str, Any]) -> bool:
+        if not existing:
+            return False
+        old_s = (existing.get("suggestedShelter") or {}).get("shelterId")
+        new_s = (new_prompt.get("suggestedShelter") or {}).get("shelterId")
+        return (
+            existing.get("type") == new_prompt.get("type")
+            and old_s == new_s
+            and int(existing.get("excessBlankets", 0)) == int(new_prompt.get("excessBlankets", 0))
+            and int(existing.get("excessJackets", 0)) == int(new_prompt.get("excessJackets", 0))
+        )
+
     def reconcile_shelter_change(self, shelter_id: str) -> list[dict[str, Any]]:
-        """Detect over-committed active claims after a shelter need drop and suggest reroutes."""
+        """Detect over-committed active claims or urgent spikes after a shelter need change."""
         shelter = self.store.get_shelter(shelter_id)
+        shelters = self.store.list_shelters()
+        shelter_map = {s["shelterId"]: s for s in shelters}
+        all_claims = self.store.list_claims()
+        now_epoch = self._now_epoch()
+
+        def _is_active_unexpired(c: dict[str, Any]) -> bool:
+            if c["status"] == ClaimStatus.IN_TRANSIT:
+                return True
+            if c["status"] == ClaimStatus.CLAIMED:
+                exp = c.get("leaseExpiresAt")
+                return exp is None or int(exp) >= now_epoch
+            return False
+
+        alerts: list[dict[str, Any]] = []
+
+        # 1. Check if this shelter now has excess committed cargo (need dropped)
         allowed_b = max(0, int(shelter["blanketsNeeded"]) - int(shelter["blanketsDelivered"]))
         allowed_j = max(0, int(shelter["jacketsNeeded"]) - int(shelter["jacketsDelivered"]))
         excess_b = int(shelter["blanketsCommitted"]) - allowed_b
         excess_j = int(shelter["jacketsCommitted"]) - allowed_j
 
-        if excess_b <= 0 and excess_j <= 0:
-            return []
-
-        active_claims = [
-            c
-            for c in self.store.list_claims()
-            if c["targetShelterId"] == shelter_id and c["status"] in (ClaimStatus.CLAIMED, ClaimStatus.IN_TRANSIT)
+        targeting_claims = [
+            c for c in all_claims if c["targetShelterId"] == shelter_id and _is_active_unexpired(c)
         ]
-        active_claims.sort(key=lambda c: c.get("createdAt", ""), reverse=True)
+        targeting_claims.sort(key=lambda c: c.get("createdAt", ""), reverse=True)
 
-        shelters = self.store.list_shelters()
-        alerts: list[dict[str, Any]] = []
-        rem_excess_b = max(0, excess_b)
-        rem_excess_j = max(0, excess_j)
+        if excess_b > 0 or excess_j > 0:
+            rem_excess_b = max(0, excess_b)
+            rem_excess_j = max(0, excess_j)
+            for claim in targeting_claims:
+                if rem_excess_b <= 0 and rem_excess_j <= 0:
+                    break
+                candidates = self._rank_reroute_shelters(shelter, claim, shelters)
+                best = candidates[0] if candidates else None
+                prompt = {
+                    "type": "SHELTER_NEED_CHANGED",
+                    "reason": (
+                        f"{shelter['name']} reduced its need ({shelter['blanketsNeeded']}B/{shelter['jacketsNeeded']}J). "
+                        f"Your shipment ({claim['blankets']}B/{claim['jackets']}J) now exceeds unmet demand."
+                    ),
+                    "excessBlankets": rem_excess_b,
+                    "excessJackets": rem_excess_j,
+                    "suggestedShelter": best,
+                    "createdAt": utc_now_iso(),
+                }
+                if not self._prompt_equivalent(claim.get("pendingReroute"), prompt):
+                    updated_claim = self.store.save_claim_prompt(claim["claimId"], prompt)
+                    if updated_claim:
+                        alerts.append(
+                            {
+                                "claimId": claim["claimId"],
+                                "claimVersion": updated_claim["version"],
+                                "volunteerId": claim["volunteerId"],
+                                "prompt": prompt,
+                            }
+                        )
+                rem_excess_b -= int(claim["blankets"])
+                rem_excess_j -= int(claim["jackets"])
+        else:
+            # Need increased enough to absorb committed cargo -> clear stale need-drop prompts
+            for claim in targeting_claims:
+                existing_prompt = claim.get("pendingReroute")
+                if existing_prompt and existing_prompt.get("type") == "SHELTER_NEED_CHANGED":
+                    self.store.save_claim_prompt(claim["claimId"], None)
 
-        for claim in active_claims:
-            if rem_excess_b <= 0 and rem_excess_j <= 0:
-                break
-            candidates = self._rank_reroute_shelters(shelter, claim, shelters)
-            best = candidates[0] if candidates else None
-            prompt = {
-                "reason": (
-                    f"{shelter['name']} reduced its need ({shelter['blanketsNeeded']}B/{shelter['jacketsNeeded']}J). "
-                    f"Your shipment ({claim['blankets']}B/{claim['jackets']}J) now exceeds unmet demand."
-                ),
-                "excessBlankets": rem_excess_b,
-                "excessJackets": rem_excess_j,
-                "suggestedShelter": best,
-                "createdAt": utc_now_iso(),
-            }
-            updated_claim = self.store.save_claim_prompt(claim["claimId"], prompt)
-            if updated_claim:
-                alerts.append(
-                    {
-                        "claimId": claim["claimId"],
-                        "claimVersion": updated_claim["version"],
-                        "volunteerId": claim["volunteerId"],
-                        "prompt": prompt,
-                    }
+        # 2. Check if this shelter escalated to CRITICAL/HIGH urgency with unmet demand
+        unmet_b, unmet_j = shelter_remaining_need(shelter)
+        urgent_weight = URGENCY_WEIGHT.get(shelter["urgency"], 1)
+        if (unmet_b > 0 or unmet_j > 0) and urgent_weight >= URGENCY_WEIGHT[Urgency.HIGH]:
+            other_active = [
+                c for c in all_claims if c["targetShelterId"] != shelter_id and _is_active_unexpired(c)
+            ]
+            other_active.sort(key=lambda c: (not bool(c.get("hasSurplus")), c.get("createdAt", "")), reverse=False)
+            rem_unmet_b = unmet_b
+            rem_unmet_j = unmet_j
+            for claim in other_active:
+                if rem_unmet_b <= 0 and rem_unmet_j <= 0:
+                    break
+                current_target = shelter_map.get(claim["targetShelterId"])
+                if not current_target:
+                    continue
+                target_weight = URGENCY_WEIGHT.get(current_target["urgency"], 1)
+                is_lower_urgency = target_weight < urgent_weight
+                is_surplus_claim = bool(claim.get("hasSurplus"))
+                if not is_lower_urgency and not is_surplus_claim:
+                    continue
+                useful = (int(claim["blankets"]) > 0 and rem_unmet_b > 0) or (
+                    int(claim["jackets"]) > 0 and rem_unmet_j > 0
                 )
-            rem_excess_b -= int(claim["blankets"])
-            rem_excess_j -= int(claim["jackets"])
+                if not useful:
+                    continue
+                dist = haversine_km(current_target["lat"], current_target["lng"], shelter["lat"], shelter["lng"])
+                suggested = {
+                    "shelterId": shelter["shelterId"],
+                    "name": shelter["name"],
+                    "neighborhood": shelter["neighborhood"],
+                    "urgency": shelter["urgency"],
+                    "unmetBlankets": unmet_b,
+                    "unmetJackets": unmet_j,
+                    "distanceKm": dist,
+                }
+                prompt = {
+                    "type": "URGENT_SHELTER_SPIKE",
+                    "reason": (
+                        f"{shelter['name']} escalated to {shelter['urgency']} urgency "
+                        f"(unmet {unmet_b}B/{unmet_j}J). Consider rerouting from {current_target['name']}."
+                    ),
+                    "excessBlankets": int(claim.get("surplusBlankets", 0)),
+                    "excessJackets": int(claim.get("surplusJackets", 0)),
+                    "suggestedShelter": suggested,
+                    "createdAt": utc_now_iso(),
+                }
+                if not self._prompt_equivalent(claim.get("pendingReroute"), prompt):
+                    updated_claim = self.store.save_claim_prompt(claim["claimId"], prompt)
+                    if updated_claim:
+                        alerts.append(
+                            {
+                                "claimId": claim["claimId"],
+                                "claimVersion": updated_claim["version"],
+                                "volunteerId": claim["volunteerId"],
+                                "prompt": prompt,
+                            }
+                        )
+                rem_unmet_b -= int(claim["blankets"])
+                rem_unmet_j -= int(claim["jackets"])
 
         if alerts:
             self.store.append_ledger(

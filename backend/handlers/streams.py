@@ -1,13 +1,16 @@
-"""DynamoDB Streams Lambda handler for mid-route reconciliation and TTL lease expiry."""
+"""DynamoDB Streams Lambda handler for mid-route shelter need reconciliation.
+
+Note: Claim lease expiry is enforced lazily in the claim transaction
+(`status = :avail OR leaseExpiresAt < :now`) rather than depending on DynamoDB TTL.
+DynamoDB TTL on ClaimsTable is used solely to clean up old terminal claim records.
+"""
 
 from __future__ import annotations
 
 from typing import Any
 
-from core.models import ClaimStatus
 from core.service import BlanketRunService
 from core.store import DynamoStore
-from handlers.ws import broadcast_ws
 
 _SERVICE: BlanketRunService | None = None
 
@@ -15,7 +18,7 @@ _SERVICE: BlanketRunService | None = None
 def _get_service() -> BlanketRunService:
     global _SERVICE
     if _SERVICE is None:
-        _SERVICE = BlanketRunService(DynamoStore(), broadcaster=broadcast_ws)
+        _SERVICE = BlanketRunService(DynamoStore())
     return _SERVICE
 
 
@@ -24,10 +27,25 @@ def _ddb_str(image: dict[str, Any], key: str) -> str | None:
     return val.get("S") if isinstance(val, dict) else None
 
 
+def _ddb_num(image: dict[str, Any], key: str) -> str | None:
+    val = image.get(key)
+    return val.get("N") if isinstance(val, dict) else None
+
+
+def _shelter_need_changed(old_img: dict[str, Any], new_img: dict[str, Any]) -> bool:
+    if not old_img:
+        return True
+    return (
+        _ddb_num(old_img, "blanketsNeeded") != _ddb_num(new_img, "blanketsNeeded")
+        or _ddb_num(old_img, "jacketsNeeded") != _ddb_num(new_img, "jacketsNeeded")
+        or _ddb_str(old_img, "urgency") != _ddb_str(new_img, "urgency")
+    )
+
+
 def lambda_handler(event: dict[str, Any], _context: Any, service: BlanketRunService | None = None) -> dict[str, Any]:
     svc = service or _get_service()
     reconciled_shelters = 0
-    expired_claims = 0
+    ignored_ttl_removals = 0
 
     for record in event.get("Records", []):
         event_name = record.get("eventName")
@@ -35,19 +53,16 @@ def lambda_handler(event: dict[str, Any], _context: Any, service: BlanketRunServ
         new_img = ddb.get("NewImage") or {}
         old_img = ddb.get("OldImage") or {}
 
-        # Shelter need updated -> detect over-committed active claims and push reroute prompts
+        # Shelter need or urgency changed -> reconcile active routes idempotently
         if event_name == "MODIFY" and "shelterId" in new_img:
-            shelter_id = _ddb_str(new_img, "shelterId")
-            if shelter_id:
-                svc.reconcile_shelter_change(shelter_id)
-                reconciled_shelters += 1
+            if _shelter_need_changed(old_img, new_img):
+                shelter_id = _ddb_str(new_img, "shelterId")
+                if shelter_id:
+                    svc.reconcile_shelter_change(shelter_id)
+                    reconciled_shelters += 1
 
-        # Claims table TTL removal -> revert unconfirmed CLAIMED bundle back to AVAILABLE
+        # ClaimsTable TTL REMOVE is cleanup-only for old terminal records; lease expiry is lazy
         if event_name == "REMOVE" and "claimId" in old_img:
-            old_status = _ddb_str(old_img, "status")
-            claim_id = _ddb_str(old_img, "claimId")
-            if claim_id and old_status == ClaimStatus.CLAIMED:
-                svc.expire_claim_lease(claim_id)
-                expired_claims += 1
+            ignored_ttl_removals += 1
 
-    return {"reconciledShelters": reconciled_shelters, "expiredClaims": expired_claims}
+    return {"reconciledShelters": reconciled_shelters, "ignoredTtlRemovals": ignored_ttl_removals}
