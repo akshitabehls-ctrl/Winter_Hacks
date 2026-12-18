@@ -1,151 +1,224 @@
-# Blanket Run — WinterHacks 2026
+# Blanket Run
 
-> **Hackathon:** Winter Hacks (Event 03 of the Bharat Builds Tour — WeMakeDevs × AWS Builder Center, Dec 17–20, 2026)  
-> **Problem:** Help a volunteer group turn a pile of donated blankets and jackets into useful deliveries. Show what each collection point has, what nearby shelters have asked for, and which pickups volunteers have claimed.  
-> **The Hard Part:** Keeping stock accurate when two volunteers claim the same bundle or a shelter's needs change mid-route.
+**Blanket Run** coordinates winter relief logistics for volunteer groups turning piles of donated blankets and jackets into shelter deliveries. It tracks what each collection point has on hand, what nearby shelters need, and which pickups volunteers have claimed—without losing track of inventory when two volunteers claim the same bundle at once or when a shelter's needs change mid-route.
 
 ---
 
-## 1. WinterHacks Context & Winning Strategy
-
-### Event & Submission Essentials
-* **Format & Timeline:** Online student hackathon (Dec 17–20, 2026), solo or teams of 1–4 university students in India (18+).
-* **Prizes & Perks:** ₹10 Lakh total in AWS credits across the top 8 projects (`$3,000` for 1st; `$7,000` split across 2nd–8th), plus **Amazon fast-track interviews** for the top 10 students from winning projects.
-* **Mandatory Verification:** All team members need a **WeMakeDevs** account and an **AWS Builder Center** profile with **SheerID student verification**.
-* **Required Submission Artifacts:**
-  1. **Public GitHub Repo** built from scratch during the hackathon window, with setup instructions and AWS integration documented in `README.md`.
-  2. **Demo Video (< 3 minutes)** on YouTube (public or unlisted, verified in an incognito browser). *Features not demonstrated on video are generally not counted.*
-  3. **Official Submission Write-up** explaining problem, solution, and AWS usage.
-* **Track Alignment:** Target **Ship It** (live deployed URL on AWS where cloud architecture counts) + **Best UI** (clean, intuitive UX), and optionally incorporate an AWS open-source tool (**SAM**, **Strands**, **Cedar**) aligned with **Build It**.
-
-### What Judges Look For (Across Bharat Builds Tour)
-Judges (engineers, founders, and developer advocates from Amazon, Netflix, Adobe, Meta, Uber, etc.) consistently reward:
-1. **Concrete, high-empathy real-world pain point** with clear users rather than generic CRUD or AI wrappers.
-2. **Real systems complexity hidden behind a clean UI** — handling failure modes, concurrency, and state consistency rather than happy-path mockups.
-3. **Genuine AWS architectural fit** — AWS services solving the core bottleneck of the problem.
-4. **End-to-end demo completeness** — a tight, working, deployed flow proved visually in under 3 minutes.
-
----
-
-## 2. Blanket Run — End-to-End Pipeline
-
-### System Architecture (AWS-Native)
+## Architecture
 
 ```text
-[Volunteer / Shelter / Coordinator PWA] (Next.js + Tailwind on AWS Amplify)
-        │ REST (HTTPS)                        ▲ Live Reroutes & Stock Updates (WSS)
-        ▼                                     │
-[API Gateway (HTTP + WebSocket)] ◄────────────┴──── [WebSocket Broadcaster Lambda]
-        │                                                    ▲
-        ▼                                                    │
-[Core API Lambdas (SAM / Node or Python)]                    │
-        │                                                    │
-        ├──► [Amazon DynamoDB] ──(DynamoDB Streams)──► [Reconciliation Lambda]
-        │     • Conditional Writes & TransactWriteItems       • Detects shelter need drop/spike
-        │     • TTL lease expiry on stale claims              • Re-matches in-transit surplus
-        │                                                    • Logs audit trail + pushes WSS alert
-        └──► (Optional) [Strands Agents / Bedrock] for donation-pile intake → structured bundles
++-------------------------------------------------------+
+|  React + Vite + TypeScript Dashboard (AWS Amplify)    |
+|  • Polls GET /state every 3s for stock, needs,        |
+|    claims, pendingReroute prompts, and StockLedger    |
++---------------------------+---------------------------+
+                            | HTTPS (REST)
+                            v
++-------------------------------------------------------+
+|              Amazon API Gateway (HTTP API)            |
++---------------------------+---------------------------+
+                            |
+                            v
++-------------------------------------------------------+
+|          ApiFunction (AWS Lambda, Python 3.12)        |
+|  • Atomic DynamoDB TransactWriteItems                 |
+|  • Lazy lease expiry & requestId idempotency          |
+|  • Version-guarded delivery, reroute, and return      |
++---------------------------+---------------------------+
+                            |
+                            v
++-------------------------------------------------------+
+|                    Amazon DynamoDB                    |
+|  • CollectionPoints  (available/reserved/inTransit/   |
+|                       delivered counters)             |
+|  • Bundles           (status, version, leaseExpiresAt)|
+|  • Shelters          (needed/committed/delivered)     |
+|  • Claims            (version, requestId,             |
+|                       pendingReroute, cleanup TTL)    |
+|  • StockLedger       (append-only audit log)          |
+|  • Idempotency       (requestId deduplication + TTL)  |
++---------------------------+---------------------------+
+                            | DynamoDB Streams (SheltersTable)
+                            v
++-------------------------------------------------------+
+|      ReconcileStreamFunction (AWS Lambda, Python)     |
+|  • Detects shelter need drops & urgency spikes        |
+|  • Writes pendingReroute prompts idempotently         |
++-------------------------------------------------------+
 ```
 
-### Solving "The Hard Part"
+---
 
-#### A. Two Volunteers Claiming the Same Bundle (Optimistic Concurrency + Leases)
-* Every claimable `Bundle` carries a `status` (`AVAILABLE`, `CLAIMED`, `IN_TRANSIT`, `DELIVERED`) and a monotonic `version` integer.
-* Claiming a bundle executes an atomic DynamoDB **`TransactWriteItems`** transaction:
-  * Updates `Bundle` with `ConditionExpression: "#status = :avail AND #version = :v"` (incrementing `version`, recording `claimedBy` and `leaseExpiresAt`).
-  * Atomically decrements `availableQty` and increments `reservedQty` on the `CollectionPoint` inventory.
-  * Creates the `VolunteerClaim` record.
-* **Graceful Conflict Recovery:** The second volunteer's request fails safely with `ConditionalCheckFailedException` → `409 Conflict` plus **instant fallback bundle suggestions** nearby matching the target shelter's need.
-* **No Zombie Locks:** A DynamoDB **TTL** on unconfirmed claims (e.g., 20–30 min pickup window) triggers DynamoDB Streams → Lambda to auto-release expired holds back to `AVAILABLE`.
+## How Claims Work (Concurrency, Lazy Lease Expiry, Idempotency)
 
-#### B. Shelter Needs Changing Mid-Route (Event-Driven Reconciliation)
-* `ShelterNeed` records track `requestedQty`, `committedQty` (active claims heading to that shelter), and `deliveredQty`.
-* Whenever a shelter updates its needs mid-route (e.g., blanket demand drops from `40 → 15`, while another shelter marks XL jackets `URGENT`), **DynamoDB Streams** invoke the **Reconciliation Lambda**:
-  1. Compares updated `requestedQty` against active `CLAIMED` / `IN_TRANSIT` claims targeting that shelter.
-  2. Identifies excess/unneeded cargo in transit and finds nearby shelters with unmet demand ranked by urgency and distance.
-  3. Sends a real-time **API Gateway WebSocket** alert to the volunteer with two atomic one-tap options:
-     * **Accept Re-route** → single `TransactWriteItems` swaps the destination shelter and updates both shelters' `committedQty`.
-     * **Return Surplus to Hub** → releases excess cargo back into collection-point stock cleanly.
-* Every state transition (`CLAIM`, `CONFLICT_BLOCKED`, `LEASE_EXPIRED`, `MIDROUTE_REROUTE`, `DELIVERED`) is written to an append-only **`StockLedger`** table for full auditability.
+### 1. Atomic Claiming on Status / Lease Only
+Claiming a bundle runs a single DynamoDB `TransactWriteItems` transaction across `BundlesTable`, `CollectionPointsTable`, `SheltersTable`, `ClaimsTable`, `StockLedgerTable`, and `IdempotencyTable`.
 
-### Core Product Surfaces
-1. **Collection Points & Stock Board:** Live hub breakdown (`Available` / `Reserved` / `In-Transit`) + quick **"Pile → Bundle"** intake (optionally assisted by an AWS **Strands** agent parsing messy volunteer intake notes into structured, gradable bundles).
-2. **Shelter Needs & Urgency Board:** Real-time shelter requests by item/size with fulfillment progress (`Delivered`, `In-Transit`, `Unmet`).
-3. **Volunteer Run View + Live Audit Drawer:** Claim bundles, view active route/target shelter, handle instant mid-route reroute prompts, and inspect the live `StockLedger` audit log.
+* Claims do **not** require a client-supplied `expectedVersion`, so a stale browser screen does not cause false conflicts when a bundle is genuinely available.
+* Every write to a `Bundle` or `Claim` increments its monotonic `version`. Delivery (`POST /claims/{id}/deliver`), reroute (`POST /claims/{id}/reroute`), and return-to-hub (`POST /claims/{id}/return`) **require** the current claim `version` in their `ConditionExpression` so a stale screen fails cleanly with `409 Conflict` instead of overwriting a newer route or reroute prompt.
+* When two volunteers race for the same bundle, DynamoDB commits one transaction and cancels the other with `TransactionCanceledException`, which the API translates to `409 Conflict` along with nearby claimable fallback bundles and a `CONFLICT_BLOCKED` ledger entry.
+
+### 2. Why Lazy Lease Expiry Instead of DynamoDB TTL
+DynamoDB TTL deletion is asynchronous and can lag minutes to hours, so relying on TTL deletion to unlock abandoned pickups leaves bundles stuck as `CLAIMED` far past their pickup window.
+
+Instead, Blanket Run enforces lease expiry **lazily** in the claim transaction itself:
+* While a bundle is `CLAIMED`, it carries an integer `leaseExpiresAt` (epoch seconds).
+* The service passes the current epoch time (`:now`) into the transaction—never computed inside the expression—and allows a claim when `status = :avail` or when `status = :claimed AND leaseExpiresAt < :now`.
+* If an expired lease is taken over, the **same atomic transaction** marks the old claim `EXPIRED`, swaps the old and new shelters' `committed` counters (keeping `CollectionPoint` `reserved` counters exact), creates the new claim, and writes both `LEASE_EXPIRED` and `CLAIM` entries to `StockLedger`.
+* `leaseExpiresAt` is removed as soon as a claim is picked up (`IN_TRANSIT`) or finalized.
+* DynamoDB TTL (`ttlEpoch`) is kept **only** for cleaning up old terminal claim records (7-day retention) and idempotency keys (24-hour retention).
+
+### 3. Client Idempotency (`requestId`)
+`POST /bundles/{bundleId}/claim`, `/pickup`, `/deliver`, `/reroute`, and `/return` accept a client-generated `requestId`. The `requestId` is stored on the claim and committed atomically to `IdempotencyTable` (`ConditionExpression: attribute_not_exists(requestId)`). Replaying the same `requestId`—even after a network timeout or concurrent retry—returns the original successful response without creating duplicate claims or mutating inventory twice. `MemoryStore` enforces the exact same semantics in-memory.
 
 ---
 
-## 3. 72-Hour Execution Plan (Dec 17–20)
+## How Mid-Route Rerouting Works
 
-* **Phase 1 (Night 1 / Dec 18 Morning) — Foundation & State Machine:**
-  * Scaffold repo with **AWS SAM** (`template.yaml` for DynamoDB w/ Streams & TTL, HTTP API, WebSocket API, Lambdas).
-  * Implement and unit-test `claimBundle` (`TransactWriteItems`), `releaseExpiredClaim`, `updateShelterNeed`, and `reconcileInTransit`.
-  * Seed realistic demo data (3 collection points, 4 shelters, ~12 bundles).
-* **Phase 2 (Dec 18 Afternoon/Night) — Frontend & Real-Time Loop:**
-  * Build Next.js/React PWA with the 3 core views + WebSocket client.
-  * Wire `409 Conflict` fallback suggestions and mid-route reroute modal.
-  * Deploy backend via `sam deploy` and frontend via **AWS Amplify** to lock in a live public URL.
-* **Phase 3 (Dec 19) — UI Polish + Concurrency Proof Mode:**
-  * Refine UI/UX (*Best UI* polish, crisp status badges, mobile-friendly volunteer view).
-  * Add an in-app **Split-Screen Race Simulator / Audit Drawer** so judges can watch simultaneous claims and mid-route shelter updates resolve in real time.
-  * Optionally integrate **Cognito** / **Cedar** policy checks for `Volunteer`, `ShelterAdmin`, and `Coordinator` permissions.
-* **Phase 4 (Dec 20) — Verification, Docs & Video:**
-  * Complete **SheerID student verification** on AWS Builder Center for all team members.
-  * Finalize `README.md` with architecture diagram, live URL, and local setup instructions.
-  * Record, verify (incognito YouTube check), and submit the **< 3-minute demo video** well before the deadline.
+1. **Detection:** When a shelter reduces its requested blankets/jackets (creating over-committed cargo) or another shelter escalates to `HIGH`/`CRITICAL` urgency with unmet demand, reconciliation runs synchronously on `PATCH /shelters/{shelterId}/needs` and idempotently via the `SheltersTable` DynamoDB Stream (`ReconcileStreamFunction`).
+2. **Prompting via Polling:** Reconciliation attaches a `pendingReroute` object (reason, excess counts, and highest-ranked nearby shelter by fit, urgency, and distance) onto affected active claims and increments `claim.version`. The frontend polls `GET /state` every 3 seconds and surfaces the prompt automatically.
+3. **Atomic Volunteer Actions:** Both actions are guarded by `claim.version` and `requestId`:
+   * **Accept Re-route** (`POST /claims/{claimId}/reroute`) swaps `targetShelterId`, decrements the old shelter's `committed` counters (guarded against going negative), increments the new shelter's `committed` counters, clears `pendingReroute`, and writes `MIDROUTE_REROUTE` to `StockLedger` in **one transaction**.
+   * **Return to Hub** (`POST /claims/{claimId}/return`) releases stock from `reserved` or `inTransit` back to `available` at the origin collection point, decrements the shelter's `committed` counters, resets the bundle to `AVAILABLE`, and writes `RETURN_TO_HUB` to `StockLedger` in **one transaction**.
+
+Every state transition writes an append-only `StockLedger` record: `CLAIM`, `CONFLICT_BLOCKED`, `LEASE_EXPIRED`, `MIDROUTE_REROUTE`, `RETURN_TO_HUB`, `DELIVERED` (plus `PILE_SORTED`, `PICKUP_CONFIRMED`, `SHELTER_NEED_UPDATED`, `REROUTE_ALERT_SENT`, and `SYSTEM_SEEDED`).
 
 ---
 
-## 4. Demo Video Script (< 3 Minutes)
-
-* **0:00–0:25 — Problem & Hook:** Donation piles vs. fast-changing winter shelter needs; why spreadsheets break on simultaneous claims and mid-route changes.
-* **0:25–0:55 — Live App Walkthrough (Deployed AWS URL):** Collection Points, Shelter Needs, and creating a structured bundle from a donation pile.
-* **0:55–1:40 — Proof #1 (Simultaneous Claim Race):** Two side-by-side volunteer sessions claim Bundle `#B-04` at the same time — Volunteer A locks it (`200 OK`), Volunteer B gets an instant `409 Conflict` + nearby alternative suggestion, and stock remains exact.
-* **1:40–2:25 — Proof #2 (Mid-Route Shelter Change):** While Volunteer A is `In-Transit`, Shelter 1 drops its blanket need to `0` (while Shelter 2 marks blankets `Urgent`). Volunteer A receives an instant WebSocket reroute prompt, taps **Accept Reroute**, and the `StockLedger` + fulfillment counters reconcile cleanly.
-* **2:25–2:50 — AWS Architecture Recap:** Amplify, API Gateway (REST + WebSockets), Lambda, and DynamoDB `TransactWriteItems` + Streams.
-
----
-
-## 5. Repository Structure & Running Locally / Deploying with AWS SAM
+## Repository Layout
 
 ```text
-├── template.yaml          # AWS SAM template (DynamoDB + Streams + TTL, HTTP + WebSocket APIs, Lambdas)
-├── samconfig.toml         # SAM deploy configuration
+├── template.yaml           # AWS SAM template (DynamoDB + Streams + TTL, HTTP API, Lambdas)
+├── samconfig.toml          # SAM deploy configuration
 ├── backend/
-│   ├── core/              # Shared domain models, DynamoStore (TransactWriteItems) & MemoryStore, BlanketRunService
-│   ├── handlers/          # AWS Lambda handlers (api.py, streams.py, ws.py)
-│   ├── local_server.py    # FastAPI + WebSocket local dev server running the exact same service
-│   └── tests/             # Concurrency race, mid-route reroute, TTL expiry & Lambda handler tests
-└── frontend/              # React + Vite + TypeScript operational dashboard & race simulator
+│   ├── core/
+│   │   ├── models.py       # Domain statuses, ledger event constants, pile parser, haversine
+│   │   ├── seed.py         # Seed collection points, bundles, and shelters
+│   │   ├── store.py        # MemoryStore and DynamoStore (TransactWriteItems + idempotency)
+│   │   └── service.py      # Shared BlanketRunService used by Lambda and FastAPI
+│   ├── handlers/
+│   │   ├── api.py          # API Gateway HTTP API Lambda handler
+│   │   └── streams.py      # DynamoDB Streams shelter-reconciliation Lambda handler
+│   ├── local_server.py     # FastAPI local dev server backed by MemoryStore
+│   ├── requirements.txt    # Lambda runtime dependencies
+│   └── tests/              # pytest suite running against MemoryStore and moto DynamoStore
+├── frontend/               # React + Vite + TypeScript dashboard (3-second HTTP polling)
+└── scripts/
+    └── race_test.py        # Real-AWS concurrent claim race & conservation invariant proof script
 ```
 
-### Run Locally (Instant Dev Mode)
-1. **Start the local API + WebSocket server** (using `ml_env` or any Python env with `fastapi`, `uvicorn`, `pydantic`):
-   ```bash
-   uvicorn backend.local_server:app --reload --port 8000
-   ```
-   *(If running from repo root on WSL: `PYTHONPATH=backend /home/mriga/miniconda3/envs/ml_env/bin/uvicorn backend.local_server:app --reload --port 8000`)*
-2. **Start the frontend:**
-   ```bash
-   cd frontend
-   npm install
-   npm run dev
-   ```
-3. **Run concurrency & reconciliation tests:**
-   ```bash
-   /home/mriga/miniconda3/envs/ml_env/bin/pytest -v backend/tests
-   ```
+---
 
-### Deploy Live to AWS (Ship It)
-1. Build and deploy the backend with **AWS SAM CLI**:
-   ```bash
-   sam build
-   sam deploy --guided
-   ```
-2. Copy the `HttpApiUrl` and `WebSocketUrl` outputs into `frontend/.env.production`:
-   ```env
-   VITE_API_URL=https://<your-http-api-id>.execute-api.<region>.amazonaws.com/prod
-   VITE_WS_URL=wss://<your-ws-api-id>.execute-api.<region>.amazonaws.com/prod
-   ```
-3. Build `frontend/` (`npm run build`) and deploy `frontend/dist` to **AWS Amplify Hosting** (or S3 + CloudFront).
+## Local Setup
 
+### Prerequisites
+* Python 3.11+
+* Node.js 18+ and npm
+
+### 1. Create a Python virtual environment and install dependencies
+```bash
+python -m venv .venv
+# Linux / macOS:
+source .venv/bin/activate
+# Windows PowerShell:
+.venv\Scripts\Activate.ps1
+
+pip install -r backend/requirements.txt fastapi uvicorn pydantic pytest "moto[dynamodb]" httpx
+```
+
+### 2. Start the local API server
+```bash
+PYTHONPATH=backend uvicorn local_server:app --reload --port 8000
+```
+On Windows PowerShell:
+```powershell
+$env:PYTHONPATH="backend"
+uvicorn local_server:app --reload --port 8000
+```
+
+### 3. Start the React + Vite frontend
+```bash
+cd frontend
+npm install
+npm run dev
+```
+Open `http://localhost:5173`. By default the frontend targets `http://127.0.0.1:8000` (override with `VITE_API_URL` in `frontend/.env.local`).
+
+---
+
+## Running Tests
+
+Run the full `pytest` suite (tests both `MemoryStore` and `DynamoStore` via `moto`):
+```bash
+pytest -v backend/tests
+```
+
+Coverage includes:
+* Immediate lazy takeover of expired leases (both different-shelter and same-shelter) with exact stock and `LEASE_EXPIRED` ledger verification
+* `409 Conflict` with fallback alternatives on unexpired leases
+* Idempotent `requestId` replays (sequential and concurrent) across claim, pickup, reroute, return, and deliver
+* 24-thread concurrent claim races (on available bundles and expired leases) and 20-thread `moto` DynamoDB concurrency races
+* 120-step randomized lifecycle invariant checks (`available + reserved + inTransit + delivered == original total` per collection point, non-negative shelter `committed`)
+* Stale-version rejection (`409`) for delivery, reroute, and return
+* End-to-end reroute accept, return-to-hub, whole-bundle surplus flagging, urgent-shelter spike reconciliation, and idempotent stream handling
+
+---
+
+## Deploying to AWS
+
+### 1. Deploy backend with AWS SAM
+```bash
+sam validate
+sam build
+sam deploy --guided
+```
+Record the `HttpApiUrl` output from the CloudFormation stack (for example `https://<api-id>.execute-api.<region>.amazonaws.com/prod`).
+
+### 2. Seed initial data (optional demo data)
+```bash
+curl -X POST "https://<api-id>.execute-api.<region>.amazonaws.com/prod/demo/reset"
+```
+
+### 3. Build and deploy frontend (AWS Amplify)
+Create `frontend/.env.production` (ignored by git):
+```env
+VITE_API_URL=https://<api-id>.execute-api.<region>.amazonaws.com/prod
+```
+Build locally to verify:
+```bash
+cd frontend
+npm install
+npm run build
+```
+Deploy `frontend/` via **AWS Amplify Hosting** (set `VITE_API_URL` in Amplify Environment Variables and configure the app root as `frontend` with build output `dist`).
+
+---
+
+## Real-AWS Concurrency Race Proof (`scripts/race_test.py`)
+
+`scripts/race_test.py` uses only the Python standard library. It fetches `/state`, picks an `AVAILABLE` bundle, fires `N` (default `10`) synchronized concurrent claim requests as distinct volunteers with unique `requestId`s, prints the winner and `409` conflict count, and re-fetches `/state` to assert the conservation invariant across every collection point and shelter.
+
+```bash
+python scripts/race_test.py https://<api-id>.execute-api.<region>.amazonaws.com/prod
+```
+Optional flags:
+```bash
+python scripts/race_test.py https://<api-id>.execute-api.<region>.amazonaws.com/prod \
+  --concurrency 15 \
+  --bundle-id B-101 \
+  --shelter-id SH-HOPE
+```
+Or pass the endpoint via environment variable:
+```bash
+export BLANKET_RUN_API_URL=https://<api-id>.execute-api.<region>.amazonaws.com/prod
+python scripts/race_test.py
+```
+
+---
+
+## Known Limits
+
+* **Whole-bundle claiming (no partial splitting):** Volunteers claim an entire sorted bundle as one atomic unit. If a bundle's blanket or jacket count exceeds the target shelter's remaining need, the claim still succeeds, flags `hasSurplus` (`surplusBlankets` / `surplusJackets`) on the claim and UI, and surfaces a reroute or return-to-hub suggestion rather than splitting the physical bundle in the database.
+* **No real authentication or authorization:** Volunteer identity is selected in the UI and sent as a plain `volunteerId` field in request bodies. Production deployment would require real identity verification (e.g., JWT authorizers) and role-based access control between volunteers, shelter admins, and coordinators.
+* **Single hot inventory counter per collection point:** Every claim, pickup, return, and delivery for a collection point updates the same `CollectionPointsTable` item inside `TransactWriteItems`. Under very high contention at a single hub, DynamoDB transaction conflicts (`TransactionConflict`) could increase; production scale would shard counters or derive hub totals asynchronously from bundle states.
+* **Polling instead of push:** The frontend polls `GET /state` every 3 seconds rather than maintaining persistent WebSocket connections. This keeps the serverless stack simple and reliable at the cost of up to ~3 seconds of update latency and periodic full-table scans on demo-sized datasets (which would need pagination/GSIs at larger scale).

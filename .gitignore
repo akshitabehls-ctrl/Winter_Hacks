@@ -15,8 +15,8 @@ venv/
 # AWS SAM / Environment
 .aws-sam/
 .env
-.env.local
-.env.production
+.env.*
+!.env.example
 
 # OS
 .DS_Store
