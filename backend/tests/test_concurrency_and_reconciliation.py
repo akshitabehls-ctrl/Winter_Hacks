@@ -1003,4 +1003,101 @@ def test_dynamo_snapshot_uses_consistent_read_and_paginates(monkeypatch: pytest.
         assert all(c.get("ConsistentRead") is True for c in scan_calls)
 
 
+# ---------------------------------------------------------------------------
+# 9. Admin key protection on POST /demo/reset and POST /claims/{id}/expire
+# ---------------------------------------------------------------------------
+def test_admin_endpoints_require_matching_admin_key_in_lambda_and_fastapi(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi.testclient import TestClient
+    import local_server
+
+    svc = BlanketRunService(MemoryStore())
+    claim = svc.claim_bundle("B-101", volunteer_id="vol-1", shelter_id="SH-HOPE")
+
+    # 1. ADMIN_KEY unset -> 403 even if client sends an X-Admin-Key header
+    monkeypatch.delenv("ADMIN_KEY", raising=False)
+    for path in ["/demo/reset", f"/claims/{claim['claimId']}/expire"]:
+        resp = api_handler.lambda_handler(
+            {
+                "requestContext": {"http": {"method": "POST", "path": path}},
+                "headers": {"X-Admin-Key": "anything"},
+                "pathParameters": {"claimId": claim["claimId"]} if "claims" in path else {},
+            },
+            None,
+            service=svc,
+        )
+        assert resp["statusCode"] == 403
+
+    # 2. ADMIN_KEY set -> missing or wrong header returns 403; matching header returns 200
+    monkeypatch.setenv("ADMIN_KEY", "super-secret-admin-key")
+    for bad_headers in [{}, {"X-Admin-Key": "wrong-key"}]:
+        r_reset = api_handler.lambda_handler(
+            {
+                "requestContext": {"http": {"method": "POST", "path": "/demo/reset"}},
+                "headers": bad_headers,
+            },
+            None,
+            service=svc,
+        )
+        assert r_reset["statusCode"] == 403
+
+        r_exp = api_handler.lambda_handler(
+            {
+                "requestContext": {"http": {"method": "POST", "path": f"/claims/{claim['claimId']}/expire"}},
+                "pathParameters": {"claimId": claim["claimId"]},
+                "headers": bad_headers,
+            },
+            None,
+            service=svc,
+        )
+        assert r_exp["statusCode"] == 403
+
+    # Valid lowercase header (as API Gateway HTTP API v2 sends) succeeds on /expire and /demo/reset
+    ok_exp = api_handler.lambda_handler(
+        {
+            "requestContext": {"http": {"method": "POST", "path": f"/claims/{claim['claimId']}/expire"}},
+            "pathParameters": {"claimId": claim["claimId"]},
+            "headers": {"x-admin-key": "super-secret-admin-key"},
+        },
+        None,
+        service=svc,
+    )
+    assert ok_exp["statusCode"] == 200
+    assert json.loads(ok_exp["body"])["claim"]["status"] == ClaimStatus.EXPIRED
+
+    ok_reset = api_handler.lambda_handler(
+        {
+            "requestContext": {"http": {"method": "POST", "path": "/demo/reset"}},
+            "headers": {"X-Admin-Key": "super-secret-admin-key"},
+        },
+        None,
+        service=svc,
+    )
+    assert ok_reset["statusCode"] == 200
+
+    # 3. Same enforcement on local FastAPI server
+    local_server.store.reset_seed()
+    client = TestClient(local_server.app)
+    http_claim = client.post(
+        "/bundles/B-101/claim",
+        json={"volunteerId": "vol-1", "shelterId": "SH-HOPE", "requestId": "adm-1"},
+    ).json()["claim"]
+
+    monkeypatch.delenv("ADMIN_KEY", raising=False)
+    assert client.post("/demo/reset", headers={"X-Admin-Key": "super-secret-admin-key"}).status_code == 403
+    assert (
+        client.post(f"/claims/{http_claim['claimId']}/expire", headers={"X-Admin-Key": "super-secret-admin-key"}).status_code
+        == 403
+    )
+
+    monkeypatch.setenv("ADMIN_KEY", "local-secret")
+    assert client.post("/demo/reset").status_code == 403
+    assert client.post("/demo/reset", headers={"X-Admin-Key": "wrong"}).status_code == 403
+    assert client.post(f"/claims/{http_claim['claimId']}/expire", headers={"X-Admin-Key": "wrong"}).status_code == 403
+    assert client.post(f"/claims/{http_claim['claimId']}/expire", headers={"X-Admin-Key": "local-secret"}).status_code == 200
+    assert client.post("/demo/reset", headers={"X-Admin-Key": "local-secret"}).status_code == 200
+
+
+
 

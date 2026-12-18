@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hmac
 import json
+import os
 from typing import Any
 
 from core.models import ConflictError, NotFoundError, ValidationError
@@ -33,6 +35,17 @@ def _resp(status: int, body: dict[str, Any]) -> dict[str, Any]:
 def _parse_body(event: dict[str, Any]) -> dict[str, Any]:
     raw = event.get("body") or "{}"
     return json.loads(raw)
+
+
+def _check_admin_key(event: dict[str, Any]) -> dict[str, Any] | None:
+    expected = os.environ.get("ADMIN_KEY", "")
+    if not expected:
+        return _resp(403, {"error": "Forbidden: ADMIN_KEY is not configured on the server."})
+    headers = {k.lower(): v for k, v in (event.get("headers") or {}).items()}
+    provided = headers.get("x-admin-key") or ""
+    if not provided or not hmac.compare_digest(provided, expected):
+        return _resp(403, {"error": "Forbidden: valid X-Admin-Key header is required."})
+    return None
 
 
 def lambda_handler(event: dict[str, Any], _context: Any, service: BlanketRunService | None = None) -> dict[str, Any]:
@@ -113,6 +126,9 @@ def lambda_handler(event: dict[str, Any], _context: Any, service: BlanketRunServ
             return _resp(200, {"claim": claim, "state": svc.get_state()})
 
         if method == "POST" and "/claims/" in path and path.endswith("/expire"):
+            denied = _check_admin_key(event)
+            if denied is not None:
+                return denied
             claim_id = params.get("claimId") or path.split("/")[-2]
             claim = svc.expire_claim_lease(claim_id)
             return _resp(200, {"claim": claim, "state": svc.get_state()})
@@ -128,6 +144,9 @@ def lambda_handler(event: dict[str, Any], _context: Any, service: BlanketRunServ
             return _resp(200, {**res, "state": svc.get_state()})
 
         if method == "POST" and path.endswith("/demo/reset"):
+            denied = _check_admin_key(event)
+            if denied is not None:
+                return denied
             return _resp(200, {"state": svc.reset_demo()})
 
         return _resp(404, {"error": f"Route not found: {method} {path}"})

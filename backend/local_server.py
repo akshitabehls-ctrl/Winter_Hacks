@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hmac
+import os
 from typing import Any
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -12,6 +14,18 @@ from pydantic import BaseModel
 from core.models import ConflictError, NotFoundError, ValidationError
 from core.service import BlanketRunService
 from core.store import MemoryStore
+
+
+class ForbiddenError(Exception):
+    """Raised when an admin endpoint is called without a matching X-Admin-Key (HTTP 403)."""
+
+
+def require_admin_key(x_admin_key: str | None = Header(default=None, alias="X-Admin-Key")) -> None:
+    expected = os.environ.get("ADMIN_KEY", "")
+    if not expected:
+        raise ForbiddenError("Forbidden: ADMIN_KEY is not configured on the server.")
+    if not x_admin_key or not hmac.compare_digest(x_admin_key, expected):
+        raise ForbiddenError("Forbidden: valid X-Admin-Key header is required.")
 
 
 class IntakeBody(BaseModel):
@@ -77,6 +91,11 @@ async def _handle_not_found(_req: Any, exc: NotFoundError) -> JSONResponse:
 @app.exception_handler(ValidationError)
 async def _handle_validation(_req: Any, exc: ValidationError) -> JSONResponse:
     return JSONResponse(status_code=400, content={"error": str(exc)})
+
+
+@app.exception_handler(ForbiddenError)
+async def _handle_forbidden(_req: Any, exc: ForbiddenError) -> JSONResponse:
+    return JSONResponse(status_code=403, content={"error": str(exc)})
 
 
 @app.get("/state")
@@ -151,7 +170,7 @@ def return_claim(claim_id: str, body: VolunteerBody) -> dict[str, Any]:
     return {"claim": claim, "state": service.get_state()}
 
 
-@app.post("/claims/{claim_id}/expire")
+@app.post("/claims/{claim_id}/expire", dependencies=[Depends(require_admin_key)])
 def expire_claim(claim_id: str) -> dict[str, Any]:
     claim = service.expire_claim_lease(claim_id)
     return {"claim": claim, "state": service.get_state()}
@@ -163,6 +182,6 @@ def update_shelter(shelter_id: str, body: ShelterNeedBody) -> dict[str, Any]:
     return {**res, "state": service.get_state()}
 
 
-@app.post("/demo/reset")
+@app.post("/demo/reset", dependencies=[Depends(require_admin_key)])
 def reset_demo() -> dict[str, Any]:
     return {"state": service.reset_demo()}

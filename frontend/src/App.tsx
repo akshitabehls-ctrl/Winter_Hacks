@@ -14,7 +14,7 @@ import {
   Warehouse,
   Zap,
 } from 'lucide-react';
-import { ApiConflictError, api, newRequestId } from './api';
+import { ApiAuthError, ApiConflictError, DEFAULT_ADMIN_KEY, api, newRequestId } from './api';
 import type { AppState, Bundle, BundleAlternative, Claim, Shelter, Urgency } from './types';
 
 const VOLUNTEERS = ['Maya (Van-01)', 'Kabir (Bike-04)', 'Asha (SUV-02)'];
@@ -38,6 +38,7 @@ export default function App() {
   const [activeVolunteer, setActiveVolunteer] = useState(VOLUNTEERS[0]);
   const [targetShelters, setTargetShelters] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
+  const [adminKey, setAdminKey] = useState<string>(DEFAULT_ADMIN_KEY);
   const [toast, setToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
   // Pile -> Bundle Intake state
@@ -133,6 +134,15 @@ export default function App() {
     );
   }, [state, activeVolunteer]);
 
+  const resolveAdminKey = (): string | null => {
+    if (adminKey.trim()) return adminKey.trim();
+    const entered = window.prompt('Enter Admin Key (X-Admin-Key) for this admin action:');
+    if (!entered || !entered.trim()) return null;
+    const trimmed = entered.trim();
+    setAdminKey(trimmed);
+    return trimmed;
+  };
+
   const runAction = async (fn: () => Promise<{ state: AppState }>, okMsg?: string) => {
     setBusy(true);
     try {
@@ -144,6 +154,9 @@ export default function App() {
     } catch (err) {
       if (err instanceof ApiConflictError) {
         if (err.state) setState(err.state);
+        setToast({ kind: 'err', text: err.message });
+      } else if (err instanceof ApiAuthError) {
+        setAdminKey('');
         setToast({ kind: 'err', text: err.message });
       } else if (err instanceof Error) {
         setToast({ kind: 'err', text: err.message });
@@ -273,8 +286,10 @@ export default function App() {
             className="btn"
             disabled={busy}
             onClick={() => {
+              const key = resolveAdminKey();
+              if (!key) return;
               setRaceOutcomes(null);
-              runAction(() => api.resetDemo(), 'Reset demo state to fresh winter dispatch.');
+              runAction(() => api.resetDemo(key), 'Reset demo state to fresh winter dispatch.');
             }}
           >
             <RefreshCw size={14} /> Reset Demo
@@ -861,12 +876,14 @@ export default function App() {
                             <button
                               className="btn btn-rose"
                               disabled={busy}
-                              onClick={() =>
+                              onClick={() => {
+                                const key = resolveAdminKey();
+                                if (!key) return;
                                 runAction(
-                                  () => api.expireClaim(c.claimId),
+                                  () => api.expireClaim(c.claimId, key),
                                   `Lease expired for ${c.claimId}; ${c.bundleId} is AVAILABLE again.`
-                                )
-                              }
+                                );
+                              }}
                             >
                               Release Lease
                             </button>

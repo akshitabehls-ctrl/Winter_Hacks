@@ -20,11 +20,16 @@ Globals:
         CLAIMS_TABLE: !Ref ClaimsTable
         LEDGER_TABLE: !Ref StockLedgerTable
         IDEMPOTENCY_TABLE: !Ref IdempotencyTable
+        ADMIN_KEY: !Ref AdminKey
 
 Parameters:
   StageName:
     Type: String
     Default: prod
+  AdminKey:
+    Type: String
+    NoEcho: true
+    Description: Secret key required in the X-Admin-Key header for admin endpoints (/demo/reset and /claims/{claimId}/expire)
 
 Resources:
   # ---------------------------------------------------------------------------
@@ -119,6 +124,7 @@ Resources:
         AllowHeaders:
           - Content-Type
           - Authorization
+          - X-Admin-Key
         AllowMethods:
           - GET
           - POST

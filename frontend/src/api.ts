@@ -1,6 +1,7 @@
 import type { AppState, BundleAlternative, Claim, Urgency } from './types';
 
 export const API_BASE = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000';
+export const DEFAULT_ADMIN_KEY = import.meta.env.VITE_ADMIN_KEY || '';
 
 export function newRequestId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -20,14 +21,23 @@ export class ApiConflictError extends Error {
   }
 }
 
+export class ApiAuthError extends Error {
+  constructor(message: string) {
+    super(message);
+  }
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
-    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
     ...init,
+    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
   });
   const data = await res.json();
   if (res.status === 409) {
     throw new ApiConflictError(data.error || 'Conflict', data.alternatives || [], data.state);
+  }
+  if (res.status === 403) {
+    throw new ApiAuthError(data.error || 'Forbidden: valid X-Admin-Key header required');
   }
   if (!res.ok) {
     throw new Error(data.error || `Request failed (${res.status})`);
@@ -93,12 +103,19 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ volunteerId, version, requestId }),
     }),
-  expireClaim: (claimId: string) =>
-    request<{ claim: Claim; state: AppState }>(`/claims/${claimId}/expire`, { method: 'POST' }),
+  expireClaim: (claimId: string, adminKey?: string) =>
+    request<{ claim: Claim; state: AppState }>(`/claims/${claimId}/expire`, {
+      method: 'POST',
+      headers: adminKey ? { 'X-Admin-Key': adminKey } : undefined,
+    }),
   updateShelterNeed: (shelterId: string, blanketsNeeded: number, jacketsNeeded: number, urgency: Urgency) =>
     request<{ state: AppState }>(`/shelters/${shelterId}/needs`, {
       method: 'PATCH',
       body: JSON.stringify({ blanketsNeeded, jacketsNeeded, urgency }),
     }),
-  resetDemo: () => request<{ state: AppState }>('/demo/reset', { method: 'POST' }),
+  resetDemo: (adminKey?: string) =>
+    request<{ state: AppState }>('/demo/reset', {
+      method: 'POST',
+      headers: adminKey ? { 'X-Admin-Key': adminKey } : undefined,
+    }),
 };
