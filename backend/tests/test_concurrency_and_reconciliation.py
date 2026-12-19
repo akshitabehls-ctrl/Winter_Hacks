@@ -1228,6 +1228,108 @@ def test_race_script_classifies_non_409_losers_as_failures(
     assert rc_bad_reset == 1
 
 
+def test_race_script_spread_mode_success_false_conflict_and_busy_503(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import importlib.util
+
+    script_path = Path(__file__).resolve().parents[2] / "scripts" / "race_test.py"
+    spec = importlib.util.spec_from_file_location("race_test_spread_mod", script_path)
+    assert spec is not None and spec.loader is not None
+    race_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(race_mod)
+
+    # Scenario A: All AVAILABLE bundles at CP-NORTH succeed (requesting N=5 when hub has 2)
+    svc = BlanketRunService(MemoryStore())
+    before_state = svc.get_state()
+
+    def ok_spread_http(
+        method: str,
+        url: str,
+        payload: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        timeout: float = 15.0,
+    ) -> tuple[int, dict[str, Any], str | None]:
+        if method == "GET" and url.endswith("/state"):
+            return (200, svc.get_state(), None)
+        assert method == "POST" and "/bundles/" in url and payload is not None
+        bid = url.split("/")[-2]
+        claim = svc.claim_bundle(
+            bid,
+            volunteer_id=payload["volunteerId"],
+            shelter_id=payload["shelterId"],
+            request_id=payload["requestId"],
+        )
+        return (200, {"claim": claim}, None)
+
+    monkeypatch.setattr(race_mod, "_http_json", ok_spread_http)
+    rc_ok = race_mod.run_race("https://example.invalid/prod", concurrency=5, mode="spread")
+    out_ok = capsys.readouterr()
+    assert rc_ok == 0
+    assert "Requested 5 bundles, but hub CP-NORTH has only 2 AVAILABLE bundle(s)" in out_ok.out
+    assert "409 FALSE_CONFLICT: 0" in out_ok.out
+
+    # Scenario B: One bundle gets 409 (FALSE_CONFLICT) -> reported with bundleId + body, exits non-zero
+    svc_fc = BlanketRunService(MemoryStore())
+    before_fc = svc_fc.get_state()
+    claimed_101 = svc_fc.claim_bundle("B-101", volunteer_id="spread-vol-01", shelter_id="SH-HOPE")
+    after_fc = svc_fc.get_state()
+    get_fc = 0
+
+    def false_conflict_http(
+        method: str,
+        url: str,
+        payload: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        timeout: float = 15.0,
+    ) -> tuple[int, dict[str, Any], str | None]:
+        nonlocal get_fc
+        if method == "GET" and url.endswith("/state"):
+            get_fc += 1
+            return (200, before_fc if get_fc == 1 else after_fc, None)
+        bid = url.split("/")[-2]
+        if bid == "B-101":
+            return (200, {"claim": claimed_101}, None)
+        return (409, {"error": "Bundle B-102 was already claimed concurrently."}, None)
+
+    monkeypatch.setattr(race_mod, "_http_json", false_conflict_http)
+    rc_fc = race_mod.run_race("https://example.invalid/prod", concurrency=5, mode="spread", point_id="CP-NORTH")
+    out_fc = capsys.readouterr()
+    assert rc_fc == 1
+    assert "FALSE_CONFLICT" in out_fc.err
+    assert "B-102" in out_fc.err
+    assert "already claimed concurrently" in out_fc.err
+
+    # Scenario C: One bundle gets 503 (BUSY_503) -> reported with bundleId + body, exits non-zero
+    get_503 = 0
+
+    def busy_503_http(
+        method: str,
+        url: str,
+        payload: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        timeout: float = 15.0,
+    ) -> tuple[int, dict[str, Any], str | None]:
+        nonlocal get_503
+        if method == "GET" and url.endswith("/state"):
+            get_503 += 1
+            return (200, before_fc if get_503 == 1 else after_fc, None)
+        bid = url.split("/")[-2]
+        if bid == "B-101":
+            return (200, {"claim": claimed_101}, None)
+        return (503, {"error": "System is busy handling concurrent hub updates", "retryAfter": 1}, None)
+
+    monkeypatch.setattr(race_mod, "_http_json", busy_503_http)
+    rc_503 = race_mod.run_race("https://example.invalid/prod", concurrency=5, mode="spread", point_id="CP-NORTH")
+    out_503 = capsys.readouterr()
+    assert rc_503 == 1
+    assert "BUSY_503" in out_503.err
+    assert "B-102" in out_503.err
+    assert "System is busy" in out_503.err
+
+
+
 
 
 
