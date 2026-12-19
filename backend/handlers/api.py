@@ -7,7 +7,7 @@ import json
 import os
 from typing import Any
 
-from core.models import ConflictError, NotFoundError, ValidationError
+from core.models import ConflictError, ContentionError, NotFoundError, ValidationError
 from core.service import BlanketRunService
 from core.store import DynamoStore
 
@@ -21,13 +21,21 @@ def _get_service() -> BlanketRunService:
     return _SERVICE
 
 
-def _resp(status: int, body: dict[str, Any]) -> dict[str, Any]:
+def _resp(
+    status: int,
+    body: dict[str, Any],
+    extra_headers: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    headers = {
+        "Content-Type": "application/json",
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Expose-Headers": "Retry-After",
+    }
+    if extra_headers:
+        headers.update(extra_headers)
     return {
         "statusCode": status,
-        "headers": {
-            "Content-Type": "application/json",
-            "Access-Control-Allow-Origin": "*",
-        },
+        "headers": headers,
         "body": json.dumps(body, default=str),
     }
 
@@ -150,6 +158,12 @@ def lambda_handler(event: dict[str, Any], _context: Any, service: BlanketRunServ
             return _resp(200, {"state": svc.reset_demo()})
 
         return _resp(404, {"error": f"Route not found: {method} {path}"})
+    except ContentionError as exc:
+        return _resp(
+            503,
+            {"error": exc.message, "retryAfter": exc.retry_after},
+            extra_headers={"Retry-After": str(exc.retry_after)},
+        )
     except ConflictError as exc:
         return _resp(409, {"error": exc.message, "alternatives": exc.alternatives, "state": svc.get_state()})
     except NotFoundError as exc:

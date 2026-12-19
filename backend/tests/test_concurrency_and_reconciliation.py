@@ -26,6 +26,7 @@ from core.models import (
     BundleStatus,
     ClaimStatus,
     ConflictError,
+    ContentionError,
     LedgerEvent,
     Urgency,
     ValidationError,
@@ -872,7 +873,7 @@ def test_dynamo_transaction_conflict_retry_then_success(monkeypatch: pytest.Monk
         assert claim["volunteerId"] == "vol-retry-ok"
         assert call_count == 3  # 1 initial + 2 retries
         assert len(sleeps) == 2
-        assert all(0.01 <= s <= 0.05 for s in sleeps)
+        assert all(0.01 <= s <= 0.06 for s in sleeps)
         _assert_invariants(svc, totals)
 
         # Idempotent replay returns original claim without calling transact_write_items again
@@ -902,14 +903,18 @@ def test_dynamo_transaction_conflict_retry_then_success(monkeypatch: pytest.Monk
         assert cached["claimId"] == claim["claimId"]
 
 
-def test_dynamo_transaction_conflict_exhausted_returns_409_and_conditional_does_not_retry(
+def test_dynamo_transaction_conflict_exhausted_returns_503_and_conditional_returns_409(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from fastapi.testclient import TestClient
+    import local_server
+
     _setup_moto_env(monkeypatch)
     sleeps: list[float] = []
 
     with mock_aws():
         _create_moto_tables()
+        # Default config: 5 max attempts, 10-60 ms jittered backoff
         store = DynamoStore(sleep_fn=sleeps.append)
         store.reset_seed()
         svc = BlanketRunService(store)
@@ -923,6 +928,19 @@ def test_dynamo_transaction_conflict_exhausted_returns_409_and_conditional_does_
 
         monkeypatch.setattr(store._client, "transact_write_items", always_tx_conflict)
 
+        # Service layer raises ContentionError (NOT ConflictError)
+        with pytest.raises(ContentionError) as exc_info:
+            svc.claim_bundle("B-101", volunteer_id="vol-direct", shelter_id="SH-HOPE", request_id="txc-direct-1")
+        assert not isinstance(exc_info.value, ConflictError)
+        assert call_count == 5  # default max attempts = 5
+        assert len(sleeps) == 4  # 4 backoff sleeps between 5 attempts
+        assert all(0.01 <= s <= 0.06 for s in sleeps)
+        # Must NOT log a false CONFLICT_BLOCKED entry
+        assert all(e["eventType"] != LedgerEvent.CONFLICT_BLOCKED for e in svc.get_state()["ledger"])
+
+        # API Lambda maps ContentionError to 503 + Retry-After: 1 with a busy message
+        call_count = 0
+        sleeps.clear()
         resp = api_handler.lambda_handler(
             {
                 "requestContext": {"http": {"method": "POST", "path": "/bundles/B-101/claim"}},
@@ -934,13 +952,54 @@ def test_dynamo_transaction_conflict_exhausted_returns_409_and_conditional_does_
             None,
             service=svc,
         )
-        assert resp["statusCode"] == 409
-        assert "TransactionConflict" in json.loads(resp["body"])["error"]
-        assert call_count == 4  # 1 initial + 3 retries
-        assert len(sleeps) == 3
-        assert all(0.01 <= s <= 0.05 for s in sleeps)
+        assert resp["statusCode"] == 503
+        assert resp["headers"].get("Retry-After") == "1"
+        body = json.loads(resp["body"])
+        assert "busy" in body["error"].lower()
+        assert "already claimed" not in body["error"].lower()
+        assert call_count == 5
+        assert len(sleeps) == 4
 
-        # ConditionalCheckFailed must NOT sleep-retry; fails immediately on 1st attempt
+        # Configurable retry settings on DynamoStore (e.g. 2 max attempts, 20-30 ms)
+        custom_sleeps: list[float] = []
+        custom_store = DynamoStore(
+            sleep_fn=custom_sleeps.append,
+            tx_max_attempts=2,
+            tx_backoff_min_s=0.02,
+            tx_backoff_max_s=0.03,
+        )
+        custom_calls = 0
+
+        def always_conflict_custom(**_kwargs: Any) -> Any:
+            nonlocal custom_calls
+            custom_calls += 1
+            raise _make_tx_canceled_error([{"Code": "TransactionConflict"}])
+
+        monkeypatch.setattr(custom_store._client, "transact_write_items", always_conflict_custom)
+        with pytest.raises(ContentionError):
+            BlanketRunService(custom_store).claim_bundle("B-101", volunteer_id="vol-cfg", shelter_id="SH-HOPE")
+        assert custom_calls == 2
+        assert len(custom_sleeps) == 1
+        assert 0.02 <= custom_sleeps[0] <= 0.03
+
+        # FastAPI local_server also maps ContentionError to 503 + Retry-After: 1
+        orig_claim = local_server.service.claim_bundle
+
+        def raise_contention(*_args: Any, **_kwargs: Any) -> Any:
+            raise ContentionError("System is busy; please retry.", retry_after=1)
+
+        monkeypatch.setattr(local_server.service, "claim_bundle", raise_contention)
+        client = TestClient(local_server.app)
+        r503 = client.post(
+            "/bundles/B-101/claim",
+            json={"volunteerId": "vol-local-503", "shelterId": "SH-HOPE", "requestId": "loc-503"},
+        )
+        assert r503.status_code == 503
+        assert r503.headers.get("retry-after") == "1"
+        assert "busy" in r503.json()["error"].lower()
+        monkeypatch.setattr(local_server.service, "claim_bundle", orig_claim)
+
+        # ConditionalCheckFailed must NOT sleep-retry; maps directly to 409 Conflict
         sleeps.clear()
         cond_calls = 0
 
@@ -950,7 +1009,6 @@ def test_dynamo_transaction_conflict_exhausted_returns_409_and_conditional_does_
             raise _make_tx_canceled_error([{"Code": "ConditionalCheckFailed"}])
 
         monkeypatch.setattr(store._client, "transact_write_items", always_cond_fail)
-        # Claim B-102 first using real store? Even easier: test deliver/reroute or mock bundle claimed
         resp2 = api_handler.lambda_handler(
             {
                 "requestContext": {"http": {"method": "POST", "path": "/bundles/B-102/claim"}},

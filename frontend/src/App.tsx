@@ -14,7 +14,14 @@ import {
   Warehouse,
   Zap,
 } from 'lucide-react';
-import { ApiAuthError, ApiConflictError, DEFAULT_ADMIN_KEY, api, newRequestId } from './api';
+import {
+  ApiAuthError,
+  ApiConflictError,
+  ApiContentionError,
+  DEFAULT_ADMIN_KEY,
+  api,
+  newRequestId,
+} from './api';
 import type { AppState, Bundle, BundleAlternative, Claim, Shelter, Urgency } from './types';
 
 const VOLUNTEERS = ['Maya (Van-01)', 'Kabir (Bike-04)', 'Asha (SUV-02)'];
@@ -152,7 +159,12 @@ export default function App() {
       setLastSyncedAt(new Date().toLocaleTimeString());
       if (okMsg) setToast({ kind: 'ok', text: okMsg });
     } catch (err) {
-      if (err instanceof ApiConflictError) {
+      if (err instanceof ApiContentionError) {
+        setToast({
+          kind: 'err',
+          text: `Busy, tap again (retry in ~${err.retryAfter}s) — this hub is handling concurrent updates.`,
+        });
+      } else if (err instanceof ApiConflictError) {
         if (err.state) setState(err.state);
         setToast({ kind: 'err', text: err.message });
       } else if (err instanceof ApiAuthError) {
@@ -207,6 +219,14 @@ export default function App() {
         };
       }
       const err = res.reason;
+      if (err instanceof ApiContentionError) {
+        return {
+          volunteer: vol,
+          status: 'conflict',
+          message: `503 Busy — Busy, tap again (retry in ~${err.retryAfter}s)`,
+          alternatives: [],
+        };
+      }
       if (err instanceof ApiConflictError) {
         if (err.state) setState(err.state);
         return {

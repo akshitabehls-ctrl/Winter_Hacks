@@ -27,6 +27,15 @@ export class ApiAuthError extends Error {
   }
 }
 
+export class ApiContentionError extends Error {
+  retryAfter: number;
+
+  constructor(message: string, retryAfter = 1) {
+    super(message);
+    this.retryAfter = retryAfter;
+  }
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
     ...init,
@@ -35,6 +44,10 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const data = await res.json();
   if (res.status === 409) {
     throw new ApiConflictError(data.error || 'Conflict', data.alternatives || [], data.state);
+  }
+  if (res.status === 503) {
+    const retryAfter = Number(res.headers.get('Retry-After') || data.retryAfter || 1);
+    throw new ApiContentionError(data.error || 'System is busy. Please try again.', retryAfter);
   }
   if (res.status === 403) {
     throw new ApiAuthError(data.error || 'Forbidden: valid X-Admin-Key header required');

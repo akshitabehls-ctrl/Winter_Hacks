@@ -18,6 +18,19 @@ class ConflictError(Exception):
         self.alternatives = alternatives or []
 
 
+class ContentionError(Exception):
+    """Raised when transient DynamoDB TransactionConflict retries are exhausted (HTTP 503)."""
+
+    def __init__(
+        self,
+        message: str = "System is busy handling concurrent updates at this hub. Please try again.",
+        retry_after: int = 1,
+    ):
+        super().__init__(message)
+        self.message = message
+        self.retry_after = retry_after
+
+
 class NotFoundError(Exception):
     """Raised when a requested entity does not exist (HTTP 404)."""
 

@@ -125,6 +125,8 @@ Resources:
           - Content-Type
           - Authorization
           - X-Admin-Key
+        ExposeHeaders:
+          - Retry-After
         AllowMethods:
           - GET
           - POST

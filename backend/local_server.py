@@ -11,7 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from core.models import ConflictError, NotFoundError, ValidationError
+from core.models import ConflictError, ContentionError, NotFoundError, ValidationError
 from core.service import BlanketRunService
 from core.store import MemoryStore
 
@@ -73,6 +73,15 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.exception_handler(ContentionError)
+async def _handle_contention(_req: Any, exc: ContentionError) -> JSONResponse:
+    return JSONResponse(
+        status_code=503,
+        headers={"Retry-After": str(exc.retry_after)},
+        content={"error": exc.message, "retryAfter": exc.retry_after},
+    )
 
 
 @app.exception_handler(ConflictError)

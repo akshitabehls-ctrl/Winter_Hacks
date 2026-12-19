@@ -15,6 +15,7 @@ from .models import (
     BundleStatus,
     ClaimStatus,
     ConflictError,
+    ContentionError,
     LedgerEvent,
     NotFoundError,
     ValidationError,
@@ -625,16 +626,48 @@ class MemoryStore:
 class DynamoStore:
     """Production AWS DynamoDB store using Conditional Writes and TransactWriteItems."""
 
-    TX_CONFLICT_MAX_RETRIES = 3
+    TX_CONFLICT_MAX_ATTEMPTS = 5
     TX_CONFLICT_BACKOFF_MIN_S = 0.01
-    TX_CONFLICT_BACKOFF_MAX_S = 0.05
+    TX_CONFLICT_BACKOFF_MAX_S = 0.06
 
-    def __init__(self, sleep_fn: Callable[[float], None] | None = None) -> None:
+    def __init__(
+        self,
+        sleep_fn: Callable[[float], None] | None = None,
+        tx_max_attempts: int | None = None,
+        tx_backoff_min_s: float | None = None,
+        tx_backoff_max_s: float | None = None,
+    ) -> None:
         import boto3
         from botocore.exceptions import ClientError
 
         self._client_error = ClientError
         self._sleep = sleep_fn or time.sleep
+        self._tx_max_attempts = max(
+            1,
+            int(
+                tx_max_attempts
+                if tx_max_attempts is not None
+                else os.environ.get("TX_CONFLICT_MAX_ATTEMPTS", self.TX_CONFLICT_MAX_ATTEMPTS)
+            ),
+        )
+        self._tx_backoff_min_s = float(
+            tx_backoff_min_s
+            if tx_backoff_min_s is not None
+            else (
+                float(os.environ["TX_CONFLICT_BACKOFF_MIN_MS"]) / 1000.0
+                if "TX_CONFLICT_BACKOFF_MIN_MS" in os.environ
+                else self.TX_CONFLICT_BACKOFF_MIN_S
+            )
+        )
+        self._tx_backoff_max_s = float(
+            tx_backoff_max_s
+            if tx_backoff_max_s is not None
+            else (
+                float(os.environ["TX_CONFLICT_BACKOFF_MAX_MS"]) / 1000.0
+                if "TX_CONFLICT_BACKOFF_MAX_MS" in os.environ
+                else self.TX_CONFLICT_BACKOFF_MAX_S
+            )
+        )
         self._ddb = boto3.resource("dynamodb")
         self._client = boto3.client("dynamodb")
         self._points_name = os.environ["COLLECTION_POINTS_TABLE"]
@@ -664,15 +697,22 @@ class DynamoStore:
         conflict_message: str,
         idempotency_key: str | None = None,
         resource_id: str | None = None,
-        max_retries: int | None = None,
+        max_attempts: int | None = None,
+        backoff_min_s: float | None = None,
+        backoff_max_s: float | None = None,
     ) -> tuple[str, dict[str, Any] | None]:
-        """Run transact_write_items, retrying TransactionConflict up to max_retries with 10-50ms jitter.
+        """Run transact_write_items, retrying pure TransactionConflict with jittered backoff.
 
+        Default: up to 5 total attempts with 10-60 ms jittered backoff between retries.
         Returns ("committed", None) on commit or ("replay", cached_result) on idempotent replay.
-        Raises ConflictError on ConditionalCheckFailed or exhausted TransactionConflict retries.
+        Raises ContentionError (503) if pure TransactionConflict persists after all attempts.
+        Raises ConflictError (409) on ConditionalCheckFailed or other cancellation reasons.
         """
-        retries = self.TX_CONFLICT_MAX_RETRIES if max_retries is None else max_retries
-        for attempt in range(retries + 1):
+        attempts = max(1, self._tx_max_attempts if max_attempts is None else int(max_attempts))
+        min_s = self._tx_backoff_min_s if backoff_min_s is None else float(backoff_min_s)
+        max_s = self._tx_backoff_max_s if backoff_max_s is None else float(backoff_max_s)
+
+        for attempt in range(attempts):
             try:
                 self._client.transact_write_items(TransactItems=tx_items)
                 return ("committed", None)
@@ -691,14 +731,13 @@ class DynamoStore:
                 has_tx_conflict = "TransactionConflict" in codes
 
                 if has_tx_conflict and not has_conditional:
-                    if attempt < retries:
-                        self._sleep(random.uniform(self.TX_CONFLICT_BACKOFF_MIN_S, self.TX_CONFLICT_BACKOFF_MAX_S))
+                    if attempt < attempts - 1:
+                        self._sleep(random.uniform(min_s, max_s))
                         continue
-                    err = ConflictError(
-                        f"{conflict_message} (DynamoDB TransactionConflict persisted after {retries} retries)."
-                    )
-                    setattr(err, "tx_conflict_exhausted", True)
-                    raise err from exc
+                    raise ContentionError(
+                        f"System is busy handling concurrent hub updates; please retry ({attempts} attempts exhausted).",
+                        retry_after=1,
+                    ) from exc
 
                 raise ConflictError(conflict_message) from exc
 
@@ -1161,9 +1200,7 @@ class DynamoStore:
                 if outcome == "replay" and replay is not None:
                     return replay
                 return normalized_claim
-            except ConflictError as exc:
-                if getattr(exc, "tx_conflict_exhausted", False):
-                    raise
+            except ConflictError:
                 if attempt == 0:
                     latest = self.get_bundle(bundle_id)
                     latest_exp = latest.get("leaseExpiresAt")
