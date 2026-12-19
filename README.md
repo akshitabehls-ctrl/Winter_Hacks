@@ -56,7 +56,9 @@ Claiming a bundle runs a single DynamoDB `TransactWriteItems` transaction across
 
 * Claims do **not** require a client-supplied `expectedVersion`, so a stale browser screen does not cause false conflicts when a bundle is genuinely available.
 * Every write to a `Bundle` or `Claim` increments its monotonic `version`. Delivery (`POST /claims/{id}/deliver`), reroute (`POST /claims/{id}/reroute`), and return-to-hub (`POST /claims/{id}/return`) **require** the current claim `version` in their `ConditionExpression` so a stale screen fails cleanly with `409 Conflict` instead of overwriting a newer route or reroute prompt.
-* When two volunteers race for the same bundle, DynamoDB commits one transaction and cancels the other with `TransactionCanceledException`. `DynamoStore` inspects `CancellationReasons`: `ConditionalCheckFailed` maps directly to `409 Conflict` (with nearby claimable fallback bundles and a `CONFLICT_BLOCKED` ledger entry), while transient `TransactionConflict` cancellations are retried up to 3 times with 10–50 ms jittered backoff before returning `409 Conflict`, preserving idempotent replay results throughout.
+* When two volunteers race for the same bundle, DynamoDB commits one transaction and cancels the other with `TransactionCanceledException`. `DynamoStore` inspects `CancellationReasons`:
+  * `ConditionalCheckFailed` maps directly to `ConflictError` -> HTTP `409 Conflict` (with nearby claimable fallback bundles and a `CONFLICT_BLOCKED` ledger entry).
+  * Pure `TransactionConflict` (concurrent transactions touching a shared hub or shelter counter) is retried up to a configurable limit (default **5 total attempts** with **10–60 ms** jittered backoff, tunable via `TX_CONFLICT_MAX_ATTEMPTS`, `TX_CONFLICT_BACKOFF_MIN_MS`, `TX_CONFLICT_BACKOFF_MAX_MS`). If retries are exhausted, `DynamoStore` raises `ContentionError` -> HTTP `503 Service Unavailable` with `Retry-After: 1` and a "system is busy" body (shown in the UI as **"Busy, tap again"**)—never falsely presenting it as `409` / "already claimed". Idempotent replays return the original cached result throughout.
 * `DynamoStore.snapshot()` uses `ConsistentRead=True` and follows `LastEvaluatedKey` pagination on every table scan so `GET /state` always returns complete, strongly consistent state.
 
 ### 2. Why Lazy Lease Expiry Instead of DynamoDB TTL
@@ -205,14 +207,24 @@ Deploy `frontend/` via **AWS Amplify Hosting** (set `VITE_API_URL` in Amplify En
 
 ## Real-AWS Concurrency Race Proof (`scripts/race_test.py`)
 
-`scripts/race_test.py` uses only the Python standard library. It fetches `/state`, picks an `AVAILABLE` bundle, fires `N` (default `10`) synchronized concurrent claim requests as distinct volunteers with unique `requestId`s, classifies every losing response (`409` = expected loser; any `5xx`, timeout, network error, or non-`409` status is reported as a failure with its response body and causes a non-zero exit), and re-fetches `/state` to assert the conservation invariant across every collection point and shelter.
+`scripts/race_test.py` uses only the Python standard library and supports two contention scenarios:
+
+1. **`--mode same-bundle` (default):** Picks one `AVAILABLE` bundle and fires `N` (default `10`) synchronized concurrent claims as distinct volunteers with unique `requestId`s. Expects exactly `1` winner (`200`) and `N - 1` expected losers (`409`); any non-`409` loser (`5xx`, `503`, timeout, network error, or other status) is printed with its response body and causes a non-zero exit.
+2. **`--mode spread`:** Picks up to `N` `AVAILABLE` bundles belonging to the **same** collection point (using as many as exist at that hub if fewer than `N` are available) and fires one concurrent claim per bundle as different volunteers. Expects **every** claim to succeed (`200`). Any `409` is flagged as `FALSE_CONFLICT` with the bundle ID and response body, any other non-`200` (including `503`) is reported as a failure, and the script exits non-zero.
+
+Both modes re-fetch `/state` afterwards and assert the conservation invariant (`available + reserved + inTransit + delivered == pre-race total` for every collection point) and exact stock/shelter deltas.
 
 ```bash
+# Same-bundle race (default)
 python scripts/race_test.py https://<api-id>.execute-api.<region>.amazonaws.com/prod
+
+# Spread race across distinct bundles at one hub (surfaces false conflicts / hot-counter contention)
+python scripts/race_test.py https://<api-id>.execute-api.<region>.amazonaws.com/prod --mode spread -n 5
 ```
 Optional flags (including `--reset` with `--admin-key` or `BLANKET_RUN_ADMIN_KEY` to reset demo data first):
 ```bash
 python scripts/race_test.py https://<api-id>.execute-api.<region>.amazonaws.com/prod \
+  --mode same-bundle \
   --concurrency 15 \
   --bundle-id B-101 \
   --shelter-id SH-HOPE \
@@ -223,7 +235,7 @@ Or pass the endpoint and admin key via environment variables:
 ```bash
 export BLANKET_RUN_API_URL=https://<api-id>.execute-api.<region>.amazonaws.com/prod
 export BLANKET_RUN_ADMIN_KEY="<your-admin-key>"
-python scripts/race_test.py --reset
+python scripts/race_test.py --mode spread --reset
 ```
 
 ---
@@ -232,5 +244,5 @@ python scripts/race_test.py --reset
 
 * **Whole-bundle claiming (no partial splitting):** Volunteers claim an entire sorted bundle as one atomic unit. If a bundle's blanket or jacket count exceeds the target shelter's remaining need, the claim still succeeds, flags `hasSurplus` (`surplusBlankets` / `surplusJackets`) on the claim and UI, and surfaces a reroute or return-to-hub suggestion rather than splitting the physical bundle in the database.
 * **No real volunteer authentication or RBAC:** Admin endpoints (`POST /demo/reset` and `POST /claims/{claimId}/expire`) require the `X-Admin-Key` header matching `ADMIN_KEY`, but volunteer identity on claim/route actions is still client-supplied for hackathon demo ergonomics. Production deployment would require real identity verification (e.g., JWT authorizers) and role-based access control between volunteers, shelter admins, and coordinators.
-* **Single hot inventory counter per collection point:** Every claim, pickup, return, and delivery for a collection point updates the same `CollectionPointsTable` item inside `TransactWriteItems`. Under very high contention at a single hub, DynamoDB transaction conflicts (`TransactionConflict`) could increase; production scale would shard counters or derive hub totals asynchronously from bundle states.
+* **Single hot inventory counter per collection point:** All bundles at a single collection point share **one** inventory counter item in `CollectionPointsTable`, and every claim, pickup, return, or delivery updates that item inside `TransactWriteItems`. As a result, concurrent claims on **different** bundles at the same hub can contend in DynamoDB (`TransactionConflict`). To absorb short bursts, `DynamoStore` retries pure `TransactionConflict` cancellations up to 5 attempts with 10–60 ms jittered backoff; if contention persists past all attempts, the API raises `ContentionError` and returns `503 Service Unavailable` with `Retry-After: 1` (shown in the UI as *"Busy, tap again"*) rather than misreporting a `409` "already claimed" error. **Tradeoff:** keeping one counter item per hub gives exact, synchronous conservation (`available + reserved + inTransit + delivered`) in a single transaction with zero eventual drift, at the cost of bounded concurrent write throughput per hub; scaling beyond bursty volunteer traffic would require sharded counters or deriving hub totals asynchronously from bundle states.
 * **Polling instead of push:** The frontend polls `GET /state` every 3 seconds rather than maintaining persistent WebSocket connections. This keeps the serverless stack simple and reliable at the cost of up to ~3 seconds of update latency and periodic full-table scans on demo-sized datasets (which would need pagination/GSIs at larger scale).
